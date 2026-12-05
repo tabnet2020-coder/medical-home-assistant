@@ -21,7 +21,8 @@ import { ChangelogModal } from './components/ChangelogModal';
 import { DrugInteractionChecker } from './components/DrugInteractionChecker';
 import { PrescriptionReader } from './components/PrescriptionReader';
 import { DynamicHomeHub } from './components/DynamicHomeHub';
-import { VisitorAnalyticsModal } from './components/VisitorAnalyticsModal';
+import { AdminDashboardModal } from './components/AdminDashboardModal';
+import { useSecretAdminTrigger } from './hooks/useSecretAdminTrigger';
 import { APP_CURRENT_VERSION } from './data/changelog';
 import {
   sampleMedicineDemos,
@@ -42,24 +43,62 @@ import {
   Pill,
   FileSpreadsheet,
   AlertCircle,
-  Sparkles,
-  ArrowRight,
-  ShieldCheck,
-  CheckCircle2,
   RefreshCw,
   GitCommit,
-  Users,
-  Printer
+  Printer,
+  AlertTriangle
 } from 'lucide-react';
+
+// Fast client-side memory cache to eliminate waiting on repeat scans
+const medicineScanCache = new Map<string, MedicineAnalysisResult>();
+const labScanCache = new Map<string, LabAnalysisResult>();
+
+const quickImageKey = (prefix: string, b64: string, extra = '') =>
+  `${prefix}:${b64.length}:${b64.slice(0, 64)}:${b64.slice(-64)}:${extra}`;
+
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  body: Record<string, unknown>,
+  timeoutMs = 28000
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify(body)
+    });
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData.error || 'تعذر إتمام الفحص من الخادم.');
+    }
+    return (await response.json()) as T;
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('استغرق الخادم وقتاً أطول من المعتاد (قد يكون في وضع السكون). اضغط مرة أخرى وسيكتمل الفحص فوراً.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('medicine');
   const [isDisclaimerOpen, setIsDisclaimerOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isChangelogOpen, setIsChangelogOpen] = useState(false);
-  const [isVisitorModalOpen, setIsVisitorModalOpen] = useState(false);
+  const [isAdminDashboardOpen, setIsAdminDashboardOpen] = useState(false);
+  const [maintenanceBanner, setMaintenanceBanner] = useState<string | null>(null);
   const [selectedMedicineDetail, setSelectedMedicineDetail] = useState<Medicine | null>(null);
   const [savedHistory, setSavedHistory] = useState<SavedHistoryItem[]>([]);
+
+  // Secret hidden trigger (5 taps on logo/founder name, Ctrl+Shift+A, or #admin-console)
+  const { handleSecretTap } = useSecretAdminTrigger({
+    onUnlock: () => setIsAdminDashboardOpen(true),
+  });
 
   // Patient Warning Health Profile
   const [patientConditions, setPatientConditions] = useState<PatientHealthCondition[]>(() => {
@@ -71,15 +110,14 @@ export default function App() {
     }
   });
 
-  // Visitor quick counter in footer
-  const [visitorStats, setVisitorStats] = useState<{ totalVisits: number; uniqueVisitors: number } | null>(null);
-
   // Flow states
   const [isAnalyzingMedicine, setIsAnalyzingMedicine] = useState(false);
+  const [medicineLoadingStage, setMedicineLoadingStage] = useState('');
   const [medicineResult, setMedicineResult] = useState<MedicineAnalysisResult | null>(null);
   const [medicineError, setMedicineError] = useState<string | null>(null);
 
   const [isAnalyzingLab, setIsAnalyzingLab] = useState(false);
+  const [labLoadingStage, setLabLoadingStage] = useState('');
   const [labResult, setLabResult] = useState<LabAnalysisResult | null>(null);
   const [labError, setLabError] = useState<string | null>(null);
 
@@ -87,7 +125,7 @@ export default function App() {
   const [interactionResult, setInteractionResult] = useState<DrugInteractionResult | null>(null);
   const [prescriptionResult, setPrescriptionResult] = useState<PrescriptionAnalysisResult | null>(null);
 
-  // Initialize disclaimer acceptance & history from localStorage safely
+  // Initialize disclaimer, history, silent visitor ping & Render pre-warming
   useEffect(() => {
     try {
       const accepted = localStorage.getItem('medical_disclaimer_accepted');
@@ -108,19 +146,37 @@ export default function App() {
       console.error('Failed to parse saved history:', e);
     }
 
-    // Log initial visitor load
+    // Pre-warm Render server immediately upon opening app
+    const wakeServer = () => {
+      fetch('/api/health', { method: 'GET', cache: 'no-store' })
+        .then(r => r.json())
+        .then(info => {
+          if (info?.maintenanceMode) {
+            setMaintenanceBanner(info.maintenanceMessageAr || 'التطبيق قيد التحديث السريع.');
+          } else {
+            setMaintenanceBanner(null);
+          }
+        })
+        .catch(() => {});
+    };
+
+    wakeServer();
+
+    // Keep server warm every 10 minutes while tab is active
+    const keepAliveTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        wakeServer();
+      }
+    }, 10 * 60 * 1000);
+
+    // Silent background visitor logging (no visible UI counter)
     fetch('/api/log-visit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'page_load', details: 'تصفح التطبيق' })
-    })
-      .then(r => r.json())
-      .then(data => {
-        if (data && data.totalVisits) {
-          setVisitorStats({ totalVisits: data.totalVisits, uniqueVisitors: data.uniqueVisitors });
-        }
-      })
-      .catch(e => console.warn('Visitor log ping:', e));
+    }).catch(() => {});
+
+    return () => clearInterval(keepAliveTimer);
   }, []);
 
   const handleToggleCondition = (condition: PatientHealthCondition) => {
@@ -241,30 +297,39 @@ export default function App() {
     }
   };
 
-  // Trigger analysis for Medicine
+  // Trigger analysis for Medicine (with instant cache, progress stages, and fast timeout)
   const handleAnalyzeMedicine = async (base64Image: string, enhancementDetails: string) => {
+    const cacheKey = quickImageKey('med', base64Image, patientConditions.join(','));
+    const cached = medicineScanCache.get(cacheKey);
+    if (cached) {
+      setMedicineResult(cached);
+      setMedicineError(null);
+      return;
+    }
+
     setIsAnalyzingMedicine(true);
     setMedicineError(null);
+    setMedicineLoadingStage('جاري إرسال الصورة المضغوطة للتعرف السريع على الدواء...');
+
+    const stageTimer = setTimeout(() => {
+      setMedicineLoadingStage('جاري تدقيق المادة الفعالة والبدائل التجارية والتحقق من ملفك الصحي...');
+    }, 3000);
+
     try {
-      const response = await fetch('/api/analyze-medicine', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await fetchJsonWithTimeout<MedicineAnalysisResult>(
+        '/api/analyze-medicine',
+        {
           imageBase64: base64Image,
           mimeType: 'image/jpeg',
           enhancementDetails,
           patientConditions
-        })
-      });
+        },
+        26000
+      );
 
-      if (!response.ok) {
-        throw new Error('فشلت قراءة صورة الدواء من الخادم.');
-      }
-
-      const data: MedicineAnalysisResult = await response.json();
+      medicineScanCache.set(cacheKey, data);
       setMedicineResult(data);
 
-      // Log scan activity
       fetch('/api/log-visit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -278,29 +343,26 @@ export default function App() {
       console.error('Error analyzing medicine:', err);
       setMedicineError(err.message || 'حدث خطأ أثناء فحص صورة الدواء.');
     } finally {
+      clearTimeout(stageTimer);
       setIsAnalyzingMedicine(false);
+      setMedicineLoadingStage('');
     }
   };
 
-  // Barcode search trigger
+  // Barcode search trigger (Local-First instant check before server call)
   const handleBarcodeSearch = async (barcode: string) => {
     setIsAnalyzingMedicine(true);
     setMedicineError(null);
+    setMedicineLoadingStage('جاري مطابقة الباركود في قاعدة الأدوية...');
     try {
-      const response = await fetch('/api/search-barcode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await fetchJsonWithTimeout<MedicineAnalysisResult>(
+        '/api/search-barcode',
+        {
           barcode,
           patientConditions
-        })
-      });
-
-      if (!response.ok) {
-        throw new Error(`لم يتم العثور على دواء مسجل بالباركود: ${barcode}`);
-      }
-
-      const data: MedicineAnalysisResult = await response.json();
+        },
+        15000
+      );
       setMedicineResult(data);
 
       fetch('/api/log-visit', {
@@ -313,9 +375,10 @@ export default function App() {
         })
       }).catch(() => {});
     } catch (err: any) {
-      setMedicineError(err.message || 'تعذر مطابقة الباركود.');
+      setMedicineError(err.message || `لم يتم العثور على دواء مسجل بالباركود: ${barcode}`);
     } finally {
       setIsAnalyzingMedicine(false);
+      setMedicineLoadingStage('');
     }
   };
 
@@ -327,43 +390,52 @@ export default function App() {
     setIsAnalyzingMedicine(true);
     setMedicineError(null);
     try {
-      const response = await fetch('/api/analyze-medicine', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await fetchJsonWithTimeout<MedicineAnalysisResult>(
+        '/api/analyze-medicine',
+        {
           manualQuery: sample.mockData.tradeName,
           patientConditions
-        })
-      });
-      const data: MedicineAnalysisResult = await response.json();
+        },
+        15000
+      );
       setMedicineResult(data);
-    } catch (err: any) {
+    } catch {
       setMedicineError('تعذر فحص العينة التجريبية.');
     } finally {
       setIsAnalyzingMedicine(false);
     }
   };
 
-  // Trigger analysis for Lab
+  // Trigger analysis for Lab (with instant cache, progress stages, and fast timeout)
   const handleAnalyzeLab = async (base64Image: string, enhancementDetails: string) => {
+    const cacheKey = quickImageKey('lab', base64Image);
+    const cached = labScanCache.get(cacheKey);
+    if (cached) {
+      setLabResult(cached);
+      setLabError(null);
+      return;
+    }
+
     setIsAnalyzingLab(true);
     setLabError(null);
+    setLabLoadingStage('جاري إرسال ورقة التحاليل لقراءة القيم والأرقام بدقة...');
+
+    const stageTimer = setTimeout(() => {
+      setLabLoadingStage('جاري تدقيق النتائج حسابياً ومقارنتها بالنطاق المرجعي المعتمد...');
+    }, 3500);
+
     try {
-      const response = await fetch('/api/analyze-lab', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await fetchJsonWithTimeout<LabAnalysisResult>(
+        '/api/analyze-lab',
+        {
           imageBase64: base64Image,
           mimeType: 'image/jpeg',
           enhancementDetails
-        })
-      });
+        },
+        28000
+      );
 
-      if (!response.ok) {
-        throw new Error('فشلت قراءة ورقة التحاليل من الخادم.');
-      }
-
-      const data: LabAnalysisResult = await response.json();
+      labScanCache.set(cacheKey, data);
       setLabResult(data);
 
       fetch('/api/log-visit', {
@@ -379,7 +451,9 @@ export default function App() {
       console.error('Error analyzing lab sheet:', err);
       setLabError(err.message || 'حدث خطأ أثناء قراءة ورقة التحاليل.');
     } finally {
+      clearTimeout(stageTimer);
       setIsAnalyzingLab(false);
+      setLabLoadingStage('');
     }
   };
 
@@ -391,10 +465,9 @@ export default function App() {
     setIsAnalyzingLab(true);
     setLabError(null);
     try {
-      const response = await fetch('/api/analyze-lab', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await fetchJsonWithTimeout<LabAnalysisResult>(
+        '/api/analyze-lab',
+        {
           preselectedTests: sample.tests.map(t => ({
             testName: t.code,
             code: t.code,
@@ -402,11 +475,11 @@ export default function App() {
             unit: t.unit,
             confidence: 96
           }))
-        })
-      });
-      const data: LabAnalysisResult = await response.json();
+        },
+        15000
+      );
       setLabResult(data);
-    } catch (err: any) {
+    } catch {
       setLabError('تعذر قراءة العينة المخبرية التجريبية.');
     } finally {
       setIsAnalyzingLab(false);
@@ -420,16 +493,19 @@ export default function App() {
       if (t.id === testId) {
         let status = t.status;
         let explanation = t.simplifiedExplanationAr;
-        if (t.refData) {
-          if (newValue < t.refData.minValue) {
+        const min = typeof t.minValue === 'number' ? t.minValue : t.refData?.minValue ?? null;
+        const max = typeof t.maxValue === 'number' ? t.maxValue : t.refData?.maxValue ?? null;
+
+        if (min !== null && max !== null && min < max) {
+          if (newValue < min) {
             status = 'LOW';
-            explanation = `القيمة (${newValue} ${t.extractedUnit}) أقل من المعدل الطبيعي (${t.refData.minValue} - ${t.refData.maxValue}). ${t.refData.lowMeaningAr}`;
-          } else if (newValue > t.refData.maxValue) {
+            explanation = `القيمة (${newValue} ${t.extractedUnit || ''}) أقل من المعدل الطبيعي (${min} - ${max}). ${t.refData?.lowMeaningAr || ''}`;
+          } else if (newValue > max) {
             status = 'HIGH';
-            explanation = `القيمة (${newValue} ${t.extractedUnit}) أعلى من المعدل الطبيعي (${t.refData.minValue} - ${t.refData.maxValue}). ${t.refData.highMeaningAr}`;
+            explanation = `القيمة (${newValue} ${t.extractedUnit || ''}) أعلى من المعدل الطبيعي (${min} - ${max}). ${t.refData?.highMeaningAr || ''}`;
           } else {
             status = 'NORMAL';
-            explanation = `القيمة (${newValue} ${t.extractedUnit}) ضمن النطاق الطبيعي (${t.refData.minValue} - ${t.refData.maxValue}). ${t.refData.normalDescriptionAr}`;
+            explanation = `القيمة (${newValue} ${t.extractedUnit || ''}) ضمن النطاق الطبيعي (${min} - ${max}). ${t.refData?.normalDescriptionAr || ''}`;
           }
         }
         return {
@@ -496,11 +572,19 @@ export default function App() {
         onOpenHistory={() => setIsHistoryOpen(true)}
         savedCount={savedHistory.length}
         onOpenChangelog={() => setIsChangelogOpen(true)}
+        onSecretLogoTap={handleSecretTap}
       />
+
+      {/* Optional Maintenance Notice controlled from Admin Panel */}
+      {maintenanceBanner && (
+        <div className="bg-amber-100 border-b border-amber-300 px-4 py-2.5 text-center text-xs font-bold text-amber-950 flex items-center justify-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+          <span>{maintenanceBanner}</span>
+        </div>
+      )}
 
       {/* 2. Main Content Container */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 flex-1 w-full space-y-6">
-        {/* Full Medicine Detail Page View */}
         {selectedMedicineDetail ? (
           <MedicineDetailPage
             medicine={selectedMedicineDetail}
@@ -510,7 +594,6 @@ export default function App() {
           />
         ) : (
           <>
-            {/* Dynamic Smart Home Rotation & Personal Warning Health Profile */}
             <DynamicHomeHub
               onNavigateTab={(tab) => {
                 setSelectedMedicineDetail(null);
@@ -520,7 +603,6 @@ export default function App() {
               onToggleCondition={handleToggleCondition}
             />
 
-            {/* Health Tip of the Day */}
             <HealthTipBanner />
 
             {/* TAB 1: MEDICINE UNIT */}
@@ -551,6 +633,13 @@ export default function App() {
                   </div>
                 </div>
 
+                {isAnalyzingMedicine && medicineLoadingStage && (
+                  <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-900 text-xs font-bold flex items-center gap-2.5">
+                    <RefreshCw className="w-4 h-4 text-emerald-600 animate-spin shrink-0" />
+                    <span>{medicineLoadingStage}</span>
+                  </div>
+                )}
+
                 {medicineError && (
                   <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-red-800 text-xs flex items-center gap-2.5">
                     <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
@@ -558,7 +647,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Input Capture or Result Display */}
                 {!medicineResult ? (
                   <ImageCaptureAndEnhancer
                     mode="medicine"
@@ -627,6 +715,13 @@ export default function App() {
                   </div>
                 </div>
 
+                {isAnalyzingLab && labLoadingStage && (
+                  <div className="p-4 bg-teal-50 border border-teal-200 rounded-xl text-teal-900 text-xs font-bold flex items-center gap-2.5">
+                    <RefreshCw className="w-4 h-4 text-teal-600 animate-spin shrink-0" />
+                    <span>{labLoadingStage}</span>
+                  </div>
+                )}
+
                 {labError && (
                   <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-red-800 text-xs flex items-center gap-2.5">
                     <AlertCircle className="w-4 h-4 text-red-500 shrink-0" />
@@ -681,10 +776,10 @@ export default function App() {
         )}
       </main>
 
-      {/* 3. Footer with Visitor Counter, Print Button, and Admin Analytics */}
+      {/* 3. Clean Footer (Visitor Log & Admin Entry Completely Hidden from Public) */}
       <footer className="bg-white border-t border-slate-200 py-6 text-center text-xs text-slate-500 no-print">
         <div className="max-w-7xl mx-auto px-4 flex flex-wrap items-center justify-between gap-4">
-          <div>
+          <div onClick={handleSecretTap} className="select-none">
             <p className="font-semibold text-slate-700">
               تطبيق المساعد الطبي المنزلي • مبادرة إنسانية غير ربحية لخدمة المجتمع
             </p>
@@ -694,20 +789,6 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {/* Live Visitor Counter Button */}
-            <button
-              onClick={() => setIsVisitorModalOpen(true)}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-700 hover:text-emerald-800 border border-slate-200 transition-all flex items-center gap-1.5 cursor-pointer font-medium shadow-2xs"
-              title="عرض لوحة إحصائيات وسجل الزوار"
-            >
-              <Users className="w-3.5 h-3.5 text-emerald-600" />
-              <span>
-                الزوار: <strong className="font-bold text-slate-900">{visitorStats ? visitorStats.totalVisits.toLocaleString('ar-EG') : '1,420+'}</strong>
-              </span>
-              <span className="text-slate-300">|</span>
-              <span className="text-[10px] text-emerald-700 font-bold">لوحة الإحصائيات 📊</span>
-            </button>
-
             {/* A4 Print Button */}
             <button
               onClick={() => window.print()}
@@ -750,9 +831,17 @@ export default function App() {
         onClose={() => setIsChangelogOpen(false)}
       />
 
-      <VisitorAnalyticsModal
-        isOpen={isVisitorModalOpen}
-        onClose={() => setIsVisitorModalOpen(false)}
+      {/* Hidden Admin Control Panel (Includes Hidden Visitor Log & Performance Monitor) */}
+      <AdminDashboardModal
+        isOpen={isAdminDashboardOpen}
+        onClose={() => setIsAdminDashboardOpen(false)}
+        onSettingsChanged={(settings) => {
+          setMaintenanceBanner(
+            settings.maintenanceMode
+              ? settings.maintenanceMessageAr || 'التطبيق قيد التحديث السريع.'
+              : null
+          );
+        }}
       />
 
       <ScanHistoryModal

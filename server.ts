@@ -1,7 +1,8 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import {
@@ -18,6 +19,15 @@ import {
   VisitorLogEntry,
   VisitorStatsSummary
 } from './src/types.ts';
+import {
+  MEDICINE_RESPONSE_SCHEMA,
+  MEDICINE_STRUCTURED_PROMPT,
+  LAB_RESPONSE_SCHEMA,
+  LAB_STRUCTURED_PROMPT,
+  PRESCRIPTION_RESPONSE_SCHEMA,
+  PRESCRIPTION_STRUCTURED_PROMPT,
+  INTERACTION_RESPONSE_SCHEMA
+} from './src/config/structuredPrompts.ts';
 
 dotenv.config();
 
@@ -26,9 +36,129 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Tabony@2026';
 
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+// ----------------------------------------------------
+// Performance Cache (SHA-256) & Live Admin Telemetry
+// ----------------------------------------------------
+interface CacheEntry {
+  data: any;
+  expiresAt: number;
+}
+
+interface ScanMetricLog {
+  id: string;
+  type: 'medicine' | 'lab' | 'prescription' | 'interaction' | 'barcode';
+  label: string;
+  durationMs: number;
+  model: string;
+  cached: boolean;
+  success: boolean;
+  error?: string;
+  timestamp: string;
+}
+
+const SCAN_CACHE = new Map<string, CacheEntry>();
+const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_CACHE_ITEMS = 120;
+
+const activeSessionPings = new Map<string, number>();
+
+const runtimeState = {
+  startedAt: new Date().toISOString(),
+  cacheHits: 0,
+  errorCount: 0,
+  recentScans: [] as ScanMetricLog[],
+  settings: {
+    cacheEnabled: true,
+    fastModeEnabled: true,
+    aiTimeoutMs: 18000,
+    maintenanceMode: false,
+    maintenanceMessageAr: 'التطبيق قيد التحديث السريع، نعود للعمل خلال دقائق.'
+  }
+};
+
+function getScanCacheKey(prefix: string, content: string, extra = ''): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${prefix}:${extra}:`)
+    .update(content)
+    .digest('hex');
+}
+
+function getCachedResult(key: string) {
+  if (!runtimeState.settings.cacheEnabled) return null;
+  const entry = SCAN_CACHE.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    SCAN_CACHE.delete(key);
+    return null;
+  }
+  runtimeState.cacheHits += 1;
+  return entry.data;
+}
+
+function setCachedResult(key: string, data: any) {
+  if (!runtimeState.settings.cacheEnabled) return;
+  if (SCAN_CACHE.size >= MAX_CACHE_ITEMS) {
+    const oldestKey = SCAN_CACHE.keys().next().value;
+    if (oldestKey) SCAN_CACHE.delete(oldestKey);
+  }
+  SCAN_CACHE.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+function recordScanMetric(
+  type: ScanMetricLog['type'],
+  label: string,
+  durationMs: number,
+  options: { model?: string; cached?: boolean; success?: boolean; error?: string } = {}
+) {
+  const { model = 'local', cached = false, success = true, error } = options;
+  if (!success) runtimeState.errorCount += 1;
+
+  runtimeState.recentScans.unshift({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    type,
+    label,
+    durationMs: Math.round(durationMs),
+    model,
+    cached,
+    success,
+    error,
+    timestamp: new Date().toISOString()
+  });
+
+  if (runtimeState.recentScans.length > 80) {
+    runtimeState.recentScans.length = 80;
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('AI_TIMEOUT')), ms);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
+function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
+  const provided =
+    (req.headers['x-admin-key'] as string) ||
+    (req.body && typeof req.body.password === 'string' ? req.body.password : '') ||
+    '';
+
+  if (!provided || provided !== ADMIN_PASSWORD) {
+    return res.status(401).json({ error: 'كلمة مرور لوحة التحكم غير صحيحة' });
+  }
+  return next();
+}
 
 // ----------------------------------------------------
 // Visitor Tracking & Analytics Storage (visitors_log.json)
@@ -215,13 +345,11 @@ function computePersonalSafetyAlerts(
   return alerts;
 }
 
+const RESOLVED_API_KEY =
+  process.env.GEMINI_API_KEY || process.env.API_KEY || process.env.GOOGLE_API_KEY || '';
+
 const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
+  apiKey: RESOLVED_API_KEY,
 });
 
 // Helper: Normalize strings for Arabic/English search
@@ -232,14 +360,17 @@ function normalizeStr(str: string): string {
     .replace(/[أإآ]/g, 'ا')
     .replace(/ة/g, 'ه')
     .replace(/ى/g, 'ي')
-    .replace(/[\u064B-\u065F]/g, '') // remove arabic diacritics
+    .replace(/[\u064B-\u065F]/g, '')
     .replace(/[^a-z0-9\u0600-\u06FF]/gi, ' ')
     .trim();
 }
 
-// Helper: Parse Gemini JSON safely, handling code blocks, braces, brackets, and array responses
-function parseGeminiJsonResponse(raw: string): any {
-  let rawText = (raw || '{}').trim();
+// Helper: Parse Gemini JSON safely (handles objects, strings, code fences, arrays)
+function parseGeminiJsonResponse(raw: any): any {
+  if (raw && typeof raw === 'object') {
+    return Array.isArray(raw) ? { items: raw, medicines: raw } : raw;
+  }
+  let rawText = String(raw || '{}').trim();
   rawText = rawText.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
   const firstBrace = rawText.indexOf('{');
   const firstBracket = rawText.indexOf('[');
@@ -261,8 +392,19 @@ function parseGeminiJsonResponse(raw: string): any {
   return parsed;
 }
 
-// Helper: Call Gemini with dual-client fallback, model fallback, JSON cleanup, and robust error handling
-async function callGeminiVision(prompt: string, imageBase64: string, mimeTypeFallback: string = 'image/jpeg'): Promise<any> {
+interface GeminiCallOptions {
+  responseSchema?: Record<string, any>;
+  thinkingBudget?: number;
+  maxOutputTokens?: number;
+}
+
+// Fast, Schema-Enforced Vision Caller with Controlled Timeout & Clean Failover
+async function callGeminiVision(
+  prompt: string,
+  imageBase64: string,
+  mimeTypeFallback: string = 'image/jpeg',
+  options: GeminiCallOptions = {}
+): Promise<{ data: any; model: string }> {
   let cleanBase64 = imageBase64;
   let detectedMime = mimeTypeFallback || 'image/jpeg';
 
@@ -274,46 +416,32 @@ async function callGeminiVision(prompt: string, imageBase64: string, mimeTypeFal
     cleanBase64 = imageBase64.split(',')[1].trim();
   }
 
-  const primaryModels = ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
+  const timeoutMs = runtimeState.settings.aiTimeoutMs || 18000;
   let lastError: any = null;
 
-  // Attempt 1: AI Studio primary client with configured headers
-  for (const model of primaryModels) {
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: detectedMime,
-                data: cleanBase64,
-              },
-            },
-            { text: prompt },
-          ],
-        },
-        config: {
-          responseMimeType: 'application/json',
-        },
-      });
+  for (const model of models) {
+    const config: Record<string, any> = {
+      responseMimeType: 'application/json',
+      temperature: 0.1,
+      topP: 0.85,
+      maxOutputTokens: options.maxOutputTokens || 3072,
+    };
 
-      return parseGeminiJsonResponse(response.text || '{}');
-    } catch (err: any) {
-      console.warn(`[AI Vision - Primary] Model ${model} encountered error:`, err?.message || err);
-      lastError = err;
+    if (options.responseSchema) {
+      config.responseSchema = options.responseSchema;
     }
-  }
 
-  // Attempt 2: Standard Client fallback without custom headers (for Render and external hosting)
-  try {
-    const standardAi = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY || process.env.API_KEY || process.env.GOOGLE_API_KEY || '',
-    });
-    const fallbackModels = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
-    for (const model of fallbackModels) {
-      try {
-        const response = await standardAi.models.generateContent({
+    // Drastically cuts Gemini 2.5 Flash latency (from ~20s down to ~2-4s)
+    if (runtimeState.settings.fastModeEnabled && model.includes('2.5')) {
+      config.thinkingConfig = {
+        thinkingBudget: typeof options.thinkingBudget === 'number' ? options.thinkingBudget : 0
+      };
+    }
+
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
           model,
           contents: {
             parts: [
@@ -326,85 +454,193 @@ async function callGeminiVision(prompt: string, imageBase64: string, mimeTypeFal
               { text: prompt },
             ],
           },
-          config: {
-            responseMimeType: 'application/json',
-          },
-        });
+          config,
+        }),
+        timeoutMs
+      );
 
-        return parseGeminiJsonResponse(response.text || '{}');
-      } catch (err: any) {
-        console.warn(`[AI Vision - Standard Fallback] Model ${model} failed:`, err?.message || err);
-        lastError = err;
+      return {
+        data: parseGeminiJsonResponse(response.text || '{}'),
+        model,
+      };
+    } catch (err: any) {
+      console.warn(`[AI Vision] Model ${model} failed:`, err?.message || err);
+      lastError = err;
+
+      // If schema or thinkingConfig caused a 400 validation error, retry once with clean JSON config on same model
+      const msg = String(err?.message || '');
+      if (msg.includes('400') && (config.responseSchema || config.thinkingConfig)) {
+        try {
+          const retryRes = await withTimeout(
+            ai.models.generateContent({
+              model,
+              contents: {
+                parts: [
+                  { inlineData: { mimeType: detectedMime, data: cleanBase64 } },
+                  { text: prompt }
+                ]
+              },
+              config: { responseMimeType: 'application/json', temperature: 0.1 }
+            }),
+            timeoutMs
+          );
+          return {
+            data: parseGeminiJsonResponse(retryRes.text || '{}'),
+            model: `${model}-plain`,
+          };
+        } catch (retryErr: any) {
+          lastError = retryErr;
+        }
       }
     }
-  } catch (clientErr: any) {
-    console.warn('[AI Vision] Standard client creation error:', clientErr?.message || clientErr);
   }
 
-  throw lastError || new Error('تعذر معالجة الصورة عبر جميع نماذج الذكاء الاصطناعي.');
+  throw lastError || new Error('تعذر معالجة الصورة عبر نماذج الذكاء الاصطناعي.');
 }
 
-// Helper: Call Gemini for text-only queries with dual-client fallback
-async function callGeminiText(prompt: string): Promise<any> {
-  const primaryModels = ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
+// Fast Text Caller with Schema & Timeout
+async function callGeminiText(
+  prompt: string,
+  options: GeminiCallOptions = {}
+): Promise<{ data: any; model: string }> {
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
+  const timeoutMs = runtimeState.settings.aiTimeoutMs || 18000;
   let lastError: any = null;
 
-  for (const model of primaryModels) {
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-        },
-      });
+  for (const model of models) {
+    const config: Record<string, any> = {
+      responseMimeType: 'application/json',
+      temperature: 0.1,
+      maxOutputTokens: options.maxOutputTokens || 2048,
+    };
 
-      return parseGeminiJsonResponse(response.text || '{}');
-    } catch (err: any) {
-      console.warn(`[AI Text - Primary] Model ${model} encountered error:`, err?.message || err);
-      lastError = err;
+    if (options.responseSchema) {
+      config.responseSchema = options.responseSchema;
     }
-  }
 
-  // Standard client fallback for external hosting (Render)
-  try {
-    const standardAi = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY || process.env.API_KEY || process.env.GOOGLE_API_KEY || '',
-    });
-    const fallbackModels = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
-    for (const model of fallbackModels) {
-      try {
-        const response = await standardAi.models.generateContent({
+    if (runtimeState.settings.fastModeEnabled && model.includes('2.5')) {
+      config.thinkingConfig = {
+        thinkingBudget: typeof options.thinkingBudget === 'number' ? options.thinkingBudget : 0
+      };
+    }
+
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
           model,
           contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-          },
-        });
+          config,
+        }),
+        timeoutMs
+      );
 
-        return parseGeminiJsonResponse(response.text || '{}');
-      } catch (err: any) {
-        console.warn(`[AI Text - Standard Fallback] Model ${model} failed:`, err?.message || err);
-        lastError = err;
-      }
+      return {
+        data: parseGeminiJsonResponse(response.text || '{}'),
+        model,
+      };
+    } catch (err: any) {
+      console.warn(`[AI Text] Model ${model} failed:`, err?.message || err);
+      lastError = err;
     }
-  } catch (clientErr: any) {
-    console.warn('[AI Text] Standard client creation error:', clientErr?.message || clientErr);
   }
 
   throw lastError || new Error('تعذر معالجة البيانات عبر نماذج الذكاء الاصطناعي.');
 }
 
+// ----------------------------------------------------
+// 0. Health Check & Protected Admin Control Panel APIs
+// ----------------------------------------------------
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.status(200).json({
+    ok: true,
+    uptimeSec: Math.round(process.uptime()),
+    maintenanceMode: runtimeState.settings.maintenanceMode,
+    maintenanceMessageAr: runtimeState.settings.maintenanceMessageAr,
+    ts: Date.now()
+  });
+});
+
+app.get('/api/admin/overview', requireAdminAuth, (_req: Request, res: Response) => {
+  const stored = getStoredVisitorData();
+
+  // Compute active visitors in last 5 minutes
+  const cutoff = Date.now() - 5 * 60 * 1000;
+  let activeCount = 0;
+  for (const [ip, ts] of activeSessionPings.entries()) {
+    if (ts >= cutoff) activeCount++;
+    else activeSessionPings.delete(ip);
+  }
+
+  const aiScans = runtimeState.recentScans.filter((s) => s.success && !s.cached);
+  const avgLatencyMs =
+    aiScans.length > 0
+      ? Math.round(aiScans.reduce((sum, s) => sum + s.durationMs, 0) / aiScans.length)
+      : 0;
+
+  return res.json({
+    startedAt: runtimeState.startedAt,
+    uptimeSec: Math.round(process.uptime()),
+    memoryMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
+    hasGeminiKey: Boolean(RESOLVED_API_KEY),
+    totalVisits: stored.totalVisits,
+    uniqueVisitors: stored.uniqueVisitors,
+    onlineNow: Math.max(1, activeCount),
+    totalScans: stored.totalScans,
+    cacheSize: SCAN_CACHE.size,
+    cacheHits: runtimeState.cacheHits,
+    avgLatencyMs,
+    errorCount: runtimeState.errorCount,
+    breakdown: stored.breakdown,
+    recentScans: runtimeState.recentScans.slice(0, 50),
+    recentVisitors: stored.recentVisitors,
+    settings: runtimeState.settings,
+  });
+});
+
+app.post('/api/admin/clear-cache', requireAdminAuth, (_req: Request, res: Response) => {
+  const cleared = SCAN_CACHE.size;
+  SCAN_CACHE.clear();
+  return res.json({ ok: true, cleared });
+});
+
+app.post('/api/admin/settings', requireAdminAuth, (req: Request, res: Response) => {
+  const { cacheEnabled, fastModeEnabled, aiTimeoutMs, maintenanceMode, maintenanceMessageAr } = req.body || {};
+  if (typeof cacheEnabled === 'boolean') runtimeState.settings.cacheEnabled = cacheEnabled;
+  if (typeof fastModeEnabled === 'boolean') runtimeState.settings.fastModeEnabled = fastModeEnabled;
+  if (typeof aiTimeoutMs === 'number' && aiTimeoutMs >= 8000 && aiTimeoutMs <= 45000) {
+    runtimeState.settings.aiTimeoutMs = aiTimeoutMs;
+  }
+  if (typeof maintenanceMode === 'boolean') runtimeState.settings.maintenanceMode = maintenanceMode;
+  if (typeof maintenanceMessageAr === 'string') runtimeState.settings.maintenanceMessageAr = maintenanceMessageAr;
+
+  return res.json({ ok: true, settings: runtimeState.settings });
+});
 
 // ----------------------------------------------------
-// 1. API: Analyze Medicine Packaging (OCR & Matching)
+// 1. API: Analyze Medicine Packaging (Structured Schema + Cache)
 // ----------------------------------------------------
 app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
+  const startMs = Date.now();
   try {
     const imageBase64 = req.body.imageBase64 || req.body.image || req.body.base64Image;
     const mimeType = req.body.mimeType || 'image/jpeg';
     const manualQuery = req.body.manualQuery;
     const patientConditions: PatientHealthCondition[] = req.body.patientConditions || [];
+
+    const cacheKey = imageBase64
+      ? getScanCacheKey('med', imageBase64, patientConditions.join(','))
+      : '';
+    if (cacheKey) {
+      const cached = getCachedResult(cacheKey);
+      if (cached) {
+        recordScanMetric('medicine', cached.detectedTradeName || 'دواء', Date.now() - startMs, {
+          model: 'cache',
+          cached: true,
+          success: true
+        });
+        return res.json(cached);
+      }
+    }
 
     let detectedTradeName = '';
     let detectedActiveIngredient = '';
@@ -427,47 +663,22 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
     let aiHowToTake = '';
     let aiExpiryDate = '';
     let aiHandwrittenNotes = '';
+    let usedModel = 'local-db';
 
     if (imageBase64) {
-      const prompt = `
-أنت صيدلي إكلينيكي خبير واستشاري علم الأدوية السريري وتعتمد على أحدث قواعد البيانات الدوائية والمكملات الغذائية العالمية المعتمدة (OpenFDA, WHO Model Formulary, BNF, Dietary Supplements Databases).
-انظر إلى الصورة المرفقة واستخرج اسم الدواء التجاري (tradeName) والمادة الفعالة (activeIngredient) والشركة المصنعة (manufacturer) والتركيز (strength) والشكل الصيدلاني (dosageForm) بدقة متناهية.
-إذا كانت الصورة لعلبة دواء أو شريط أو دواء ذي ألوان فاتحة أو بيضاء (مثل NosiFol أو Panadol أو Cialis أو Augmentin أو المكملات الغذائية)، دقق النظر في الحواف والنصوص الصغيرة المطبوعة ولا ترجع أبداً قيماً فارغة أو 'دواء غير محدد' إذا كان هناك أي نص مرئي.
-
-قواعد وتوجيهات حرجة:
-1. اقرأ بدقة جميع أنواع المستحضرات: أدوية بشرية، مكملات غذائية (Dietary Supplements)، أكياس بودرة قابلة للحل في الماء (Sachets)، فوار، كبسولات، أقراص، محاليل، مراهم، قطرات.
-2. إذا كان المستحضر يحتوي على عدة مواد فعالة مجتمعة (Combination Product مثل NosiFol الذي يحتوي على Inositol, Folic Acid, Zinc, Betaine, Vitamins B6, B12 من إنتاج شركة Sakura Italia)، اذكر جميع المواد الفعالة بدقة ووضوح في حقل activeIngredient ولا تكتفِ بواحدة فقط.
-3. فتش بدقة عن أي كتابة بخط اليد (Handwritten Notes) كتبها الصيدلي أو الطبيب بالقلم على العلبة (مثل: "كيس + نصف كوب ماء"، أو "1×2 بعد الأكل"، أو أي إرشادات). استخرجها حرفياً في حقل "handwrittenNotes" وأدمجها كذلك داخل حقل "howToTake". إذا لم توجد كتابة يدوية، اجعل قيمتها نصاً فارغاً "".
-4. استخرج كل نص وكلمة تظهر على العلبة بالكامل في حقل "rawExtractedText".
-
-المطلوب إخراج النتيجة بصيغة JSON فقط بهذه الحقول المحددة:
-{
-  "tradeName": "الاسم التجاري المكتوب على العلبة تماماً كما يظهر (مثلاً: NosiFol, Tyra, Panadol, Cialis, Augmentin, Congestal, Concor, Glucophage, إلخ)",
-  "activeIngredient": "المادة الفعالة أو المواد الفعالة المركبة كاملة بدقة (مثل: Inositol + Folic Acid + Zinc + Betaine + Vitamin B6 + Vitamin B12, Tadalafil, Paracetamol, إلخ)",
-  "manufacturer": "اسم الشركة المصنعة المكتوب أو شعارها (مثل: Sakura Italia, Dar Aldawa, GlaxoSmithKline, Novartis, Pfizer, Sanofi, EIPICO, إلخ)",
-  "strength": "تركيز الجرعة أو محتوى العلبة (مثل: 30 Sachets of 5.5g, 20 mg, 500 mg, 1 g, 400 mg, 10 mg, 50mg/5ml)",
-  "dosageForm": "الشكل الصيدلاني (أكياس فوارة للحل في الماء Sachets, أقراص مغلفة, كبسولات, شراب, إلخ)",
-  "confidenceScore": 95,
-  "textClarity": "high",
-  "elderlyFriendlySummary": "ملخص مبسط جداً ومطمئن باللغة العربية الواضحة (سطرين كحد أقصى) موجه لكبير السن أو عائلته يشرح ما هو الدواء ولماذا يستخدم بلغة فصيحة وسهلة جداً ومطمئنة",
-  "howToTake": "طريقة وتوقيت الاستخدام الدقيق والمناسب للمريض بما في ذلك طريقة التحضير إن كان كيساً يذاب في ماء أو شراباً",
-  "sideEffects": ["أثر جانبي 1", "أثر جانبي 2"],
-  "safetyWarnings": ["تحذير وملاحظة سلامة 1", "تحذير 2"],
-  "commercialAlternatives": ["اسم بديل تجاري 1", "اسم بديل تجاري 2", "اسم بديل تجاري 3"],
-  "rawExtractedText": "كافة النصوص والكلمات الإنجليزية والعربية المقروءة من العلبة بما فيها أي نصوص صغيرة أو كتابات يدوية",
-  "drugClass": "الفئة والتصنيف العلاجي الدقيق باللغة العربية",
-  "mechanismOfAction": "شرح علمي مبسط وعميق لآلية عمل الدواء أو المكونات داخل الجسم",
-  "indications": ["داعي استعمال 1", "داعي استعمال 2", "داعي استعمال 3"],
-  "drugInteractions": ["تداخل دوائي أو غذائي 1", "تداخل 2"],
-  "specialPopulations": "إرشادات للحوامل والمرضعات وكبار السن وأصحاب الأمراض المزمنة",
-  "storageAdvice": "شروط الحفظ والتخزين المثالية",
-  "handwrittenNotes": "النص الحرفي لأي كتابة يدوية بالقلم إن وجدت وإلا فارغ",
-  "expiryDate": "تاريخ انتهاء الصلاحية إن وجد أو 'غير محدد على الجزء الظاهر من العلبة'"
-}
-`;
-
       try {
-        const parsed = await callGeminiVision(prompt, imageBase64, mimeType);
+        const visionRes = await callGeminiVision(
+          MEDICINE_STRUCTURED_PROMPT,
+          imageBase64,
+          mimeType,
+          {
+            responseSchema: MEDICINE_RESPONSE_SCHEMA,
+            thinkingBudget: 0,
+            maxOutputTokens: 2048
+          }
+        );
+        const parsed = visionRes.data;
+        usedModel = visionRes.model;
 
         detectedTradeName = parsed.tradeName || '';
         detectedActiveIngredient = parsed.activeIngredient || '';
@@ -491,9 +702,16 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
         aiExpiryDate = parsed.expiryDate || '';
         aiHandwrittenNotes = parsed.handwrittenNotes || '';
       } catch (aiErr: any) {
-        console.error('Gemini OCR error:', aiErr?.message || aiErr);
+        console.error('Gemini Medicine OCR error:', aiErr?.message || aiErr);
+        recordScanMetric('medicine', 'فشل القراءة', Date.now() - startMs, {
+          model: 'error',
+          success: false,
+          error: aiErr?.message
+        });
         return res.status(500).json({
-          error: aiErr?.message || 'تعذر قراءة صورة العلبة عبر الذكاء الاصطناعي. يرجى التأكد من وضوح الصورة وتجربة التقاطها مرة أخرى.'
+          error: aiErr?.message === 'AI_TIMEOUT'
+            ? 'انتهت مهلة القراءة البصرية، يرجى إعادة المحاولة مرة أخرى.'
+            : (aiErr?.message || 'تعذر قراءة صورة العلبة عبر الذكاء الاصطناعي. يرجى التأكد من وضوح الصورة.')
         });
       }
     } else if (manualQuery) {
@@ -502,7 +720,6 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
       textClarity = 'high';
     }
 
-    // Identify if detectedTradeName is missing, empty, or placeholder
     const isInvalidTrade = !detectedTradeName ||
       detectedTradeName.trim() === '' ||
       detectedTradeName.includes('غير محدد') ||
@@ -513,7 +730,6 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
     let matchedMed: Medicine | null | undefined = null;
     let matchedActive: ActiveIngredient | null | undefined = null;
 
-    // A. Direct exact/substring match if tradeName is valid
     if (!isInvalidTrade) {
       const normTrade = normalizeStr(detectedTradeName);
       matchedMed = medicinesList.find(m => {
@@ -528,7 +744,6 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
       });
     }
 
-    // B. Fuzzy Search against medicinesList using OCR text, active ingredient, and manufacturer!
     const ocrCorpus = normalizeStr(`${detectedTradeName} ${detectedActiveIngredient} ${rawOcrText} ${detectedManufacturer}`);
     if ((!matchedMed || isInvalidTrade) && ocrCorpus.length >= 2) {
       let bestScore = 0;
@@ -539,34 +754,20 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
         const mEn = normalizeStr(med.tradeNameEn);
         const mAr = normalizeStr(med.tradeNameAr);
 
-        // Word token / substring match for English trade name (e.g. "nosifol", "panadol", "augmentin", "concor", "glucophage")
-        if (mEn && mEn.length >= 3 && ocrCorpus.includes(mEn)) {
-          score += 60 + mEn.length * 2;
-        }
-        // Word token / substring match for Arabic trade name
-        if (mAr && mAr.length >= 3 && ocrCorpus.includes(mAr)) {
-          score += 60 + mAr.length * 2;
-        }
+        if (mEn && mEn.length >= 3 && ocrCorpus.includes(mEn)) score += 60 + mEn.length * 2;
+        if (mAr && mAr.length >= 3 && ocrCorpus.includes(mAr)) score += 60 + mAr.length * 2;
 
-        // Active ingredient match
         const activeObj = activeIngredientsList.find(a => a.id === med.activeIngredientId);
         if (activeObj) {
           const aEn = normalizeStr(activeObj.nameEn);
           const aAr = normalizeStr(activeObj.nameAr);
-          if (aEn && aEn.length >= 4 && ocrCorpus.includes(aEn)) {
-            score += 35;
-          }
-          if (aAr && aAr.length >= 4 && ocrCorpus.includes(aAr)) {
-            score += 35;
-          }
+          if (aEn && aEn.length >= 4 && ocrCorpus.includes(aEn)) score += 35;
+          if (aAr && aAr.length >= 4 && ocrCorpus.includes(aAr)) score += 35;
         }
 
-        // Manufacturer bonus
         if (med.manufacturer) {
           const mfg = normalizeStr(med.manufacturer);
-          if (mfg.length >= 4 && ocrCorpus.includes(mfg)) {
-            score += 20;
-          }
+          if (mfg.length >= 4 && ocrCorpus.includes(mfg)) score += 20;
         }
 
         if (score > bestScore && score >= 50) {
@@ -582,7 +783,6 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
       }
     }
 
-    // C. Active ingredient matching
     const normActive = normalizeStr(detectedActiveIngredient);
     if (normActive && normActive.length >= 2) {
       matchedActive = activeIngredientsList.find(a => {
@@ -605,7 +805,6 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
       matchedMed = medicinesList.find(m => m.activeIngredientId === matchedActive?.id);
     }
 
-    // Prepare alternatives
     let commercialAlternatives = matchedActive
       ? medicinesList.filter(m => m.activeIngredientId === matchedActive?.id && m.id !== matchedMed?.id)
       : [];
@@ -626,30 +825,23 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
 
     const requiresConfirmation = confidenceScore < 80;
 
-    // D. Final recovery of fields - never return "دواء غير محدد" if a match or text is available!
     let finalTradeName = !isInvalidTrade ? detectedTradeName : '';
     if (!finalTradeName && matchedMed) {
       finalTradeName = matchedMed.tradeNameAr + (matchedMed.tradeNameEn ? ` (${matchedMed.tradeNameEn})` : '');
     }
-    if (!finalTradeName) {
-      finalTradeName = 'دواء غير محدد';
-    }
+    if (!finalTradeName) finalTradeName = 'دواء غير محدد';
 
     let finalActiveIngredient = detectedActiveIngredient;
     if ((!finalActiveIngredient || finalActiveIngredient.includes('غير محدد')) && matchedActive) {
       finalActiveIngredient = `${matchedActive.nameAr} (${matchedActive.nameEn})`;
     }
-    if (!finalActiveIngredient) {
-      finalActiveIngredient = 'غير محدد بدقة';
-    }
+    if (!finalActiveIngredient) finalActiveIngredient = 'غير محدد بدقة';
 
     let finalManufacturer = detectedManufacturer;
     if ((!finalManufacturer || finalManufacturer.includes('غير محدد')) && matchedMed) {
       finalManufacturer = matchedMed.manufacturer;
     }
-    if (!finalManufacturer) {
-      finalManufacturer = 'غير محدد';
-    }
+    if (!finalManufacturer) finalManufacturer = 'غير محدد';
 
     const finalStrength = detectedStrength || (matchedMed ? matchedMed.strength : '');
     const finalDosageForm = detectedDosageForm || (matchedMed ? matchedMed.dosageForm : '');
@@ -668,7 +860,7 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
       matchedMed ? matchedMed.descriptionAr : ''
     );
 
-    return res.json({
+    const finalPayload = {
       detectedTradeName: finalTradeName,
       detectedActiveIngredient: finalActiveIngredient,
       detectedManufacturer: finalManufacturer,
@@ -695,9 +887,25 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
       expiryDate: finalExpiryDate,
       requiresConfirmation,
       timestamp: new Date().toISOString()
+    };
+
+    if (cacheKey && finalTradeName !== 'دواء غير محدد') {
+      setCachedResult(cacheKey, finalPayload);
+    }
+
+    recordScanMetric('medicine', finalTradeName, Date.now() - startMs, {
+      model: usedModel,
+      success: true
     });
+
+    return res.json(finalPayload);
   } catch (error: any) {
     console.error('Error analyzing medicine:', error);
+    recordScanMetric('medicine', 'خطأ خادم', Date.now() - startMs, {
+      model: 'fallback',
+      success: false,
+      error: error?.message
+    });
     const query = req.body?.manualQuery;
     const rawInput = req.body?.rawOcrText || req.body?.enhancementDetails || '';
 
@@ -712,7 +920,6 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
 
     const fallbackActive = fallbackMed ? activeIngredientsList.find(a => a.id === fallbackMed.activeIngredientId) : null;
 
-    // Graceful fallback response instead of failing with 500
     return res.json({
       detectedTradeName: fallbackMed ? `${fallbackMed.tradeNameAr} (${fallbackMed.tradeNameEn})` : 'دواء غير محدد',
       detectedActiveIngredient: fallbackActive ? `${fallbackActive.nameAr} (${fallbackActive.nameEn})` : (fallbackMed ? fallbackMed.strength : 'يرجى مراجعة الصيدلي للتحقق'),
@@ -725,7 +932,7 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
       matchedMedicine: fallbackMed || null,
       activeIngredientData: fallbackActive || null,
       commercialAlternatives: fallbackActive ? medicinesList.filter(m => m.activeIngredientId === fallbackActive.id && m.id !== fallbackMed?.id) : [],
-      indicationsSummary: fallbackActive ? fallbackActive.indications : (fallbackMed ? ['يرجى مراجعة الصيدلي للتحقق من دواعي الاستعمال.'] : ['تعذر استخراج دواعي الاستعمال تلقائياً من الخادم، يرجى استشارة الصيدلي.']),
+      indicationsSummary: fallbackActive ? fallbackActive.indications : ['يرجى مراجعة الصيدلي للتحقق من دواعي الاستعمال.'],
       sideEffectsSummary: fallbackActive ? fallbackActive.sideEffects : ['يرجى قراءة النشرة الداخلية للدواء بعناية.'],
       safetyWarnings: fallbackActive ? fallbackActive.warnings : ['هذا الدواء يجب أن يؤخذ تحت إشراف صيدلي أو طبيب متخصص.'],
       elderlyFriendlySummary: fallbackActive && fallbackActive.indications.length > 0
@@ -742,11 +949,25 @@ app.post('/api/analyze-medicine', async (req: Request, res: Response) => {
 });
 
 // ----------------------------------------------------
-// 2. API: Analyze Lab Test Sheet (International Standards WHO, Mayo Clinic, IFCC)
+// 2. API: Analyze Lab Test Sheet (Structured Schema + Deterministic Math Audit + Cache)
 // ----------------------------------------------------
 app.post('/api/analyze-lab', async (req: Request, res: Response) => {
+  const startMs = Date.now();
   try {
     const { imageBase64, mimeType = 'image/jpeg', preselectedTests } = req.body;
+
+    const cacheKey = imageBase64 ? getScanCacheKey('lab', imageBase64) : '';
+    if (cacheKey) {
+      const cached = getCachedResult(cacheKey);
+      if (cached) {
+        recordScanMetric('lab', `${cached.tests?.length || 0} فحص`, Date.now() - startMs, {
+          model: 'cache',
+          cached: true,
+          success: true
+        });
+        return res.json(cached);
+      }
+    }
 
     let patientName = '';
     let patientAge = '';
@@ -756,89 +977,23 @@ app.post('/api/analyze-lab', async (req: Request, res: Response) => {
     let rawTests: any[] = [];
     let overallSummaryAr = '';
     let confidenceScore = 92;
+    let usedModel = 'sample';
 
     if (imageBase64) {
-      const prompt = `
-أنت استشاري طب المختبرات وعلم الأمراض السريري الدولي (Senior International Clinical Pathologist).
-أمامك صورة لورقة تقرير معملي لتحاليل طبية صادرة من مختبر طبي.
-مهمتك قراءة التقرير المخبري بدقة 100% واستخراج كافة الفحوصات مهما كان عددها أو نوعها وفق المعايير السريرية العالمية (WHO, IFCC, Mayo Clinic, AACC).
-
-قواعد استخراج وتفسير الفحوصات:
-1. استخرج بيانات المريض والتقرير:
-   - patientName: اسم المريض إن وجد
-   - patientAge: عمر المريض إن وجد (مثل: 35 years, 8 months, 45y)
-   - patientGender: جنس المريض إن وجد (Male / Female / ذكر / أنثى)
-   - labName: اسم المختبر أو المستشفى المطبوع في الترويسة
-   - testDate: تاريخ إجراء التحليل المطبوع في الورقة
-
-2. أنواع الفحوصات المقبولة (الكمية، والوصفية، والميكروسكوبية):
-   - الفحوصات الرقمية الكمية (Quantitative): مثل الهيموجلوبين، السكر، الكرياتينين، الكوليسترول، إنزيمات الكبد، الهرمونات، كريات الدم.
-   - الفحوصات الوصفية والشبه كمية (Qualitative / Semi-quantitative): تحاليل البول والبراز (Urine Analysis, Stool Analysis) والميكروسكوب والأمصال (Serology, Antibodies, Antigens, Cultures, H. Pylori, CRP, Widal, Pregnancy test).
-   - احفظ القيمة في "value" كما هي نصاً أو رقماً (مثل: 14.2 أو "Negative" أو "Positive" أو "Non-reactive" أو "Reactive" أو "Nil" أو "Trace" أو "+" أو "++" أو "+++" أو "2-4 /HPF").
-   - حدد "isNumeric": true إذا كانت القيمة رقماً صرفاً، و false إذا كانت نصية أو شبه كمية.
-   - حدد "numericValue": القيمة كرقم float إذا كانت رقمية، أو null إذا كانت نصية.
-
-3. القاعدة الذهبية لتحديد حالة النتيجة (status: "NORMAL" | "HIGH" | "LOW"):
-   * الأولوية الأولى (النطاق المرجعي والعلامات المطبوعة بالورقة): اعتمد دائماً أولاً على النطاق المرجعي المطبوع في الورقة نفسها (referenceRangeText, printedMin, printedMax) ووحدة القياس المطبوعة (سواء وحدات تقليدية مثل mg/dL, g/dL أو وحدات دولية SI مثل mmol/L, umol/L, g/L, IU/L)، وعلى علامات المختبر المطبوعة بجانب النتيجة (مثل H, L, High, Low, *, Abnormal, Positive).
-   * الأولوية الثانية (المعايير العالمية حسب العمر والجنس): إذا لم يكن النطاق المرجعي مطبوعاً، طبق النطاق المرجعي العالمي المعتمد (WHO / Mayo Clinic) متوافقاً تماماً مع عمر المريض وجنسه المذكورين في التقرير ووحدة القياس المحددة (لا تطبق نطاق البالغين الذكور على طفل أو أنثى!).
-   * الفحوصات الوصفية والميكروسكوبية: إذا كانت النتيجة خالية من أي عدوى أو بكتيريا أو صديد (مثل: Negative, Non-reactive, Nil, Normal, Absent, صديد طبيعي 1-3) فالحالة "NORMAL". أما إذا وجدت عدوى أو خلل أو صديد مرتفع (مثل: Positive, Reactive, ++, صديد > 5) فالحالة "HIGH".
-
-4. لكل فحص استخرج الحقول الآتية:
-   - testName: اسم الفحص بالإنجليزي كما هو مطبوع في التقرير
-   - testNameAr: الاسم الطبي الشائع باللغة العربية
-   - code: الرمز القياسي العالمي للتحليل (مثل HGB, WBC, RBC, PLT, MCV, GLU, HBA1C, CHOL, TRIG, HDL, LDL, CREAT, UREA, ALT, AST, TSH, VITD, FERRITIN, CRP, URINE_PUS, URINE_RBC, STOOL_PARASITE, H_PYLORI, إلخ)
-   - category: التصنيف الطبي (cbc, blood_sugar, lipids, kidney, liver, vitamins_hormones, inflammation, urine_stool, coagulation, other)
-   - categoryAr: اسم التصنيف بالعربية (أمراض الدم، السكر والأيض، الدهون، الكلى والأملاح، الكبد، الفيتامينات والهرمونات، الالتهابات والمناعة، البول والبراز، السيولة، أخرى)
-   - value: القيمة المستخرجة (رقم أو نص كما في التقرير)
-   - isNumeric: boolean
-   - numericValue: number أو null
-   - unit: وحدة القياس كما في التقرير
-   - referenceRangeText: النطاق الطبيعي المعتمد لهذا المريض المأخوذ من الورقة أولاً أو المعيار العالمي
-   - minValue: الحد الأدنى الرقمي المعتمد للنطاق السليم (إن وجد)
-   - maxValue: الحد الأقصى الرقمي المعتمد للنطاق السليم (إن وجد)
-   - status: "NORMAL" أو "HIGH" أو "LOW"
-   - simplifiedExplanationAr: تفسير طبي مفصل ومبسط جداً للمريض باللغة العربية يوضح ماذا تعني نتيجته مقارنة بالمعدل الطبيعي
-   - causesOfElevation: الأسباب الطبية السريرية الشائعة للارتفاع أو النتيجة الإيجابية
-   - causesOfDecrease: الأسباب الطبية السريرية الشائعة للانخفاض
-   - lifestyleAdvice: نصائح عملية وغذائية موثوقة للمريض
-   - confidence: نسبة الدقة من 0 إلى 100
-
-أخرج النتيجة بصيغة JSON فقط بهذا الهيكل:
-{
-  "patientName": "...",
-  "patientAge": "...",
-  "patientGender": "...",
-  "labName": "...",
-  "testDate": "...",
-  "overallSummaryAr": "ملخص سريري متكامل ومطمئن يشرح للمريض حالة كافة التحاليل بلغة ميسرة مع توجيهه لاستشارة الطبيب",
-  "confidenceScore": 95,
-  "tests": [
-    {
-      "testName": "Hemoglobin",
-      "testNameAr": "الهيموجلوبين (خضاب الدم)",
-      "code": "HGB",
-      "category": "cbc",
-      "categoryAr": "صورة الدم الشاملة (CBC)",
-      "value": "14.5",
-      "isNumeric": true,
-      "numericValue": 14.5,
-      "unit": "g/dL",
-      "referenceRangeText": "13.0 - 17.5",
-      "minValue": 13.0,
-      "maxValue": 17.5,
-      "status": "NORMAL",
-      "simplifiedExplanationAr": "نسبة الهيموجلوبين لديك طبيعية ومثالية وتعكس قدرة ممتازة لكريات الدم على حمل الأكسجين لكافة أنسجة الجسم.",
-      "causesOfElevation": "التدخين، الجفاف ونقص السوائل، الإقامة في المرتفعات.",
-      "causesOfDecrease": "فقر الدم (الأنيميا)، نقص الحديد، نقص فيتامين B12، النزيف.",
-      "lifestyleAdvice": "حافظ على تناول الأطعمة الغنية بالحديد وفيتامين سي لدعم تصنيع كريات الدم.",
-      "confidence": 98
-    }
-  ]
-}
-`;
-
       try {
-        const parsed = await callGeminiVision(prompt, imageBase64, mimeType);
+        const visionRes = await callGeminiVision(
+          LAB_STRUCTURED_PROMPT,
+          imageBase64,
+          mimeType,
+          {
+            responseSchema: LAB_RESPONSE_SCHEMA,
+            thinkingBudget: 0,
+            maxOutputTokens: 3584
+          }
+        );
+        const parsed = visionRes.data;
+        usedModel = visionRes.model;
+
         patientName = parsed.patientName || '';
         patientAge = parsed.patientAge || '';
         patientGender = parsed.patientGender || '';
@@ -849,6 +1004,11 @@ app.post('/api/analyze-lab', async (req: Request, res: Response) => {
         confidenceScore = typeof parsed.confidenceScore === 'number' ? parsed.confidenceScore : 90;
       } catch (aiErr: any) {
         console.error('Gemini Lab OCR error:', aiErr?.message || aiErr);
+        recordScanMetric('lab', 'فشل القراءة', Date.now() - startMs, {
+          model: 'error',
+          success: false,
+          error: aiErr?.message
+        });
         confidenceScore = 70;
       }
     } else if (preselectedTests && Array.isArray(preselectedTests)) {
@@ -864,7 +1024,6 @@ app.post('/api/analyze-lab', async (req: Request, res: Response) => {
       const normName = normalizeStr(item.testName || '');
       const normCode = normalizeStr(item.code || '');
 
-      // Check database only to complement missing metadata
       const ref = labReferencesList.find(r => {
         if (normCode && normalizeStr(r.code) === normCode) return true;
         if (normName && normalizeStr(r.nameEn) === normName) return true;
@@ -875,48 +1034,55 @@ app.post('/api/analyze-lab', async (req: Request, res: Response) => {
         });
       });
 
-      // Priority 1: Respect the status determined from the printed reference range or global pediatric/gender context
-      let status: LabStatus = 'NORMAL';
-      const rawStatus = String(item.status || item.aiStatus || '').toUpperCase();
-      if (rawStatus.includes('CRITICAL_HIGH') || rawStatus === 'HIGH' || rawStatus.includes('ABNORMAL')) {
-        status = 'HIGH';
-        highCount++;
-      } else if (rawStatus.includes('CRITICAL_LOW') || rawStatus === 'LOW') {
-        status = 'LOW';
-        lowCount++;
-      } else if (rawStatus === 'NORMAL') {
-        status = 'NORMAL';
-        normalCount++;
-      } else if (typeof item.numericValue === 'number' && ref && (item.minValue == null || item.maxValue == null)) {
-        // Fallback to database range ONLY if AI did not find/estimate a specific printed range
-        if (item.numericValue < ref.minValue) {
-          status = 'LOW';
-          lowCount++;
-        } else if (item.numericValue > ref.maxValue) {
-          status = 'HIGH';
-          highCount++;
-        } else {
-          status = 'NORMAL';
-          normalCount++;
-        }
-      } else {
-        status = 'NORMAL';
-        normalCount++;
-      }
-
-      const numVal = typeof item.numericValue === 'number'
+      const numVal = typeof item.numericValue === 'number' && !Number.isNaN(item.numericValue)
         ? item.numericValue
-        : (!isNaN(parseFloat(item.value)) ? parseFloat(item.value) : null);
+        : (!isNaN(parseFloat(String(item.value ?? '').replace(/,/g, '')))
+            ? parseFloat(String(item.value).replace(/,/g, ''))
+            : null);
       const isNum = item.isNumeric !== undefined ? Boolean(item.isNumeric) : numVal !== null;
 
       const minVal = typeof item.minValue === 'number' ? item.minValue : (ref && isNum ? ref.minValue : null);
       const maxVal = typeof item.maxValue === 'number' ? item.maxValue : (ref && isNum ? ref.maxValue : null);
 
+      // Deterministic math audit first when numeric bounds are valid
+      let status: LabStatus = 'NORMAL';
+      if (isNum && numVal !== null && minVal !== null && maxVal !== null && minVal < maxVal) {
+        const span = maxVal - minVal;
+        if (numVal > maxVal) {
+          status = numVal > maxVal + span * 0.5 ? 'CRITICAL_HIGH' : 'HIGH';
+          highCount++;
+        } else if (numVal < minVal) {
+          status = numVal < minVal - span * 0.5 ? 'CRITICAL_LOW' : 'LOW';
+          lowCount++;
+        } else {
+          status = 'NORMAL';
+          normalCount++;
+        }
+      } else {
+        const rawStatus = String(item.status || item.aiStatus || '').toUpperCase();
+        if (rawStatus.includes('CRITICAL_HIGH')) {
+          status = 'CRITICAL_HIGH';
+          highCount++;
+        } else if (rawStatus === 'HIGH' || rawStatus.includes('ABNORMAL')) {
+          status = 'HIGH';
+          highCount++;
+        } else if (rawStatus.includes('CRITICAL_LOW')) {
+          status = 'CRITICAL_LOW';
+          lowCount++;
+        } else if (rawStatus === 'LOW') {
+          status = 'LOW';
+          lowCount++;
+        } else {
+          status = 'NORMAL';
+          normalCount++;
+        }
+      }
+
       const refRangeStr = item.referenceRangeText || (minVal !== null && maxVal !== null ? `${minVal} - ${maxVal} ${item.unit || (ref ? ref.unit : '')}` : (ref ? `${ref.minValue} - ${ref.maxValue} ${ref.unit}` : 'حسب معايير المختبر'));
 
       const explanation = item.simplifiedExplanationAr || (ref
-        ? (status === 'LOW' ? ref.lowMeaningAr : status === 'HIGH' ? ref.highMeaningAr : ref.normalDescriptionAr)
-        : `النتيجة (${item.value} ${item.unit || ''}) تعتبر ${status === 'NORMAL' ? 'ضمن المعدل الطبيعي السليم' : status === 'HIGH' ? 'أعلى من المعدل المرجعي' : 'أقل من المعدل المرجعي'} المعتمد.`);
+        ? (status === 'LOW' || status === 'CRITICAL_LOW' ? ref.lowMeaningAr : status === 'HIGH' || status === 'CRITICAL_HIGH' ? ref.highMeaningAr : ref.normalDescriptionAr)
+        : `النتيجة (${item.value} ${item.unit || ''}) تعتبر ${status === 'NORMAL' ? 'ضمن المعدل الطبيعي السليم' : status === 'HIGH' || status === 'CRITICAL_HIGH' ? 'أعلى من المعدل المرجعي' : 'أقل من المعدل المرجعي'} المعتمد.`);
 
       return {
         id: item.id || `test-${idx}-${Date.now()}`,
@@ -952,9 +1118,7 @@ app.post('/api/analyze-lab', async (req: Request, res: Response) => {
       }
     }
 
-    const requiresConfirmation = confidenceScore < 80;
-
-    return res.json({
+    const finalPayload = {
       patientName,
       patientAge,
       patientGender,
@@ -966,14 +1130,30 @@ app.post('/api/analyze-lab', async (req: Request, res: Response) => {
       highCount,
       lowCount,
       confidenceScore,
-      requiresConfirmation,
+      requiresConfirmation: confidenceScore < 80,
       timestamp: new Date().toISOString(),
+    };
+
+    if (cacheKey && processedTests.length > 0) {
+      setCachedResult(cacheKey, finalPayload);
+    }
+
+    recordScanMetric('lab', `${processedTests.length} فحص`, Date.now() - startMs, {
+      model: usedModel,
+      success: processedTests.length > 0
     });
+
+    return res.json(finalPayload);
   } catch (error: any) {
     console.error('Error analyzing lab sheet:', error);
+    recordScanMetric('lab', 'خطأ خادم', Date.now() - startMs, {
+      model: 'fallback',
+      success: false,
+      error: error?.message
+    });
     return res.json({
       tests: [],
-      overallSummaryAr: 'تعذر قراءة التحاليل تلقائياً من الصورة الحالية. يرجى التأكد من وضوح إضاءة الورقة أو اختيار أحد الفحوصات الجاهزة من القائمة للتعرف على دلالاتها.',
+      overallSummaryAr: 'تعذر قراءة التحاليل تلقائياً من الصورة الحالية. يرجى التأكد من وضوح إضاءة الورقة أو إعادة المحاولة.',
       normalCount: 0,
       highCount: 0,
       lowCount: 0,
@@ -1022,7 +1202,7 @@ app.get('/api/medicines/:id/alternatives', (req: Request, res: Response) => {
   });
 });
 
-app.get('/api/active-ingredients', (req: Request, res: Response) => {
+app.get('/api/active-ingredients', (_req: Request, res: Response) => {
   return res.json(activeIngredientsList);
 });
 
@@ -1035,29 +1215,23 @@ app.get('/api/lab-references', (req: Request, res: Response) => {
 });
 
 // ----------------------------------------------------
-// 3. API: Drug Interaction & Safety Checker
+// 4. API: Drug Interaction & Safety Checker (Structured Schema)
 // ----------------------------------------------------
 app.post('/api/check-interactions', async (req: Request, res: Response) => {
+  const startMs = Date.now();
   try {
     const { medicines = [], imageBase64, mimeType = 'image/jpeg' } = req.body;
 
     let targetMedicines: string[] = Array.isArray(medicines) ? [...medicines].filter(Boolean) : [];
 
-    // If an image of multiple boxes was provided, scan it first
     if (imageBase64) {
       try {
-        const visionPrompt = `
-أنت صيدلاني خبير في التعرف البصري على الأدوية.
-أمامك صورة تحتوي على علبة دواء واحدة أو عدة علب أدوية أو شرائط.
-استخرج أسماء جميع الأدوية والمستحضرات الموجودة في الصورة بدقة متناهية:
-أرجع JSON بالصيغة التالية فقط:
-{
-  "detectedMedicines": [
-    { "name": "اسم الدواء التجاري بالإنجليزية والعربية", "activeIngredient": "المادة الفعالة" }
-  ]
-}
-`;
-        const visionData = await callGeminiVision(visionPrompt, imageBase64, mimeType);
+        const visionPrompt = `أنت صيدلاني خبير. استخرج أسماء جميع الأدوية الموجودة في الصورة كـ JSON: { "detectedMedicines": [{ "name": "...", "activeIngredient": "..." }] }`;
+        const visionRes = await callGeminiVision(visionPrompt, imageBase64, mimeType, {
+          thinkingBudget: 0,
+          maxOutputTokens: 1024
+        });
+        const visionData = visionRes.data;
         if (visionData && Array.isArray(visionData.detectedMedicines)) {
           const extracted = visionData.detectedMedicines.map((m: any) => m.name || m.tradeName).filter(Boolean);
           targetMedicines = Array.from(new Set([...targetMedicines, ...extracted]));
@@ -1071,7 +1245,6 @@ app.post('/api/check-interactions', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'يرجى تحديد أو تصوير دواءين على الأقل للتحقق من التعارض.' });
     }
 
-    // Identify local ingredients if matched
     const matchedIngredients: { medicine: string; ingredient: string }[] = [];
     for (const medName of targetMedicines) {
       const norm = normalizeStr(medName);
@@ -1084,77 +1257,25 @@ app.post('/api/check-interactions', async (req: Request, res: Response) => {
       }
     }
 
-    const interactionPrompt = `
-أنت استشاري علم الأدوية السريري وطبيب صيدلاني خبير في سلامة المرضى وتداخلات الأدوية (Clinical Drug-Drug Interaction Specialist).
-المطلوب فحص قائمة الأدوية التالية بدقة فائقة:
-الأدوية المفحوصة: ${JSON.stringify(targetMedicines)}
-${matchedIngredients.length > 0 ? `المواد الفعالة المعروفة من القاعدة المحلية: ${JSON.stringify(matchedIngredients)}` : ''}
+    const interactionPrompt = `أنت استشاري علم أدوية سريري. افحص تعارض الأدوية التالية وأرجع JSON مطابقاً للـ Schema فقط.
+الأدوية: ${JSON.stringify(targetMedicines)}
+${matchedIngredients.length > 0 ? `المواد الفعالة المعروفة: ${JSON.stringify(matchedIngredients)}` : ''}
+1. اكشف أي تكرار للمادة الفعالة (duplicateIngredients).
+2. قيّم التداخلات الدوائية بدقة (severe / moderate / mild / none) وحدد safetyStatus (SAFE / CAUTION / DANGER).
+3. أنشئ جدولاً يومياً منظماً (dailySchedule) وملخصاً صوتياً مبسطاً لكبار السن (elderlySummaryAr).`;
 
-المهام الحاسمة المطلوبة:
-1. الكشف عن المواد الفعالة المتطابقة أو المتشابهة (Duplicate Active Ingredient): فحص إذا كان المريض يأخذ نفس المادة الفعالة في مستحضرين مختلفين (مثلاً باراسيتامول في بنادول وكونجستال، أو مادتين من نفس عائلة مضادات الالتهاب NSAIDs)، مما قد يسبب تسمماً أو جرعة زائدة (Overdose).
-2. فحص التداخلات الدوائية المتبادلة (Drug-Drug Interactions): تحديد خطورة التداخل (severe خطير / moderate متوسط / mild طفيف / none لا يوجد) مع شرح التأثير والنصيحة الطبية.
-3. تقييم السلامة الإجمالي (safetyStatus):
-   - "DANGER": إذا كان هناك تعارض خطير مهدد للحياة أو تكرار مباشر لنفس المادة الفعالة بجرعات سامة.
-   - "CAUTION": إذا كان هناك تداخل متوسط يتطلب فصلاً زمنياً أو تعديل جرعة أو استشارة الطبيب.
-   - "SAFE": إذا كانت الأدوية آمنة معاً ولا يوجد بينها تعارض دوائي معتبر.
-4. جدول يومي مقترح (dailySchedule): تنظيم مواعيد تناول هذه الأدوية على مدار اليوم (الصباح، الظهيرة/بعد الغداء، المساء، قبل النوم) لضمان أقصى فاعلية وتجنب التداخلات الهضمية.
-5. ملخص موجه لكبار السن (elderlySummaryAr): كلام واضح جداً، مطمئن ومختصر بلهجة محترمة ولطيفة وبدون مصطلحات معقدة، يسهل قراءته بالصوت للمسن.
-
-أرجع النتيجة بصيغة JSON حصراً على هذا النحو:
-{
-  "safetyStatus": "SAFE" | "CAUTION" | "DANGER",
-  "summaryAr": "ملخص سريري متكامل لحالة أمان هذه الأدوية معاً",
-  "duplicateIngredients": [
-    {
-      "ingredient": "اسم المادة المكررة",
-      "medicines": ["اسم الدواء 1", "اسم الدواء 2"],
-      "warningAr": "تحذير تفصيلي من خطر الجرعة الزائدة"
-    }
-  ],
-  "interactions": [
-    {
-      "medicineA": "الدواء الأول",
-      "medicineB": "الدواء الثاني",
-      "severity": "severe" | "moderate" | "mild" | "none",
-      "effectAr": "شرح ما يحدث عند تناولهما معاً",
-      "recommendationAr": "نصيحة الصيدلي العملية (مثل الفصل بساعتين أو مراجعة الطبيب)"
-    }
-  ],
-  "dailySchedule": [
-    {
-      "timeOfDay": "morning",
-      "timeLabelAr": "الصباح (بعد الإفطار)",
-      "medicines": [
-        { "name": "اسم الدواء", "instructionAr": "مع كوب ماء كامل" }
-      ]
-    },
-    {
-      "timeOfDay": "noon",
-      "timeLabelAr": "الظهيرة (بعد الغداء)",
-      "medicines": []
-    },
-    {
-      "timeOfDay": "evening",
-      "timeLabelAr": "المساء (بعد العشاء)",
-      "medicines": []
-    },
-    {
-      "timeOfDay": "bedtime",
-      "timeLabelAr": "قبل النوم",
-      "medicines": []
-    }
-  ],
-  "elderlySummaryAr": "ملخص صوتي لطيف ومبسط لكبار السن يشرح لهم كيف يأخذون الأدوية بأمان",
-  "confidenceScore": 95
-}
-`;
-
-    let result;
+    let result: any;
+    let usedModel = 'fallback';
     try {
-      result = await callGeminiText(interactionPrompt);
+      const aiRes = await callGeminiText(interactionPrompt, {
+        responseSchema: INTERACTION_RESPONSE_SCHEMA,
+        thinkingBudget: 0,
+        maxOutputTokens: 2048
+      });
+      result = aiRes.data;
+      usedModel = aiRes.model;
     } catch (aiErr) {
       console.error('Gemini call failed for interactions, fallbacking:', aiErr);
-      // Clinical rule-based fallback
       result = {
         safetyStatus: 'CAUTION',
         summaryAr: `تم فحص الأدوية (${targetMedicines.join('، ')}). يُنصح دائماً باستشارة الصيدلي للتأكد من المباعدة الزمنية بساعتين على الأقل بين الأدوية.`,
@@ -1185,6 +1306,11 @@ ${matchedIngredients.length > 0 ? `المواد الفعالة المعروفة 
       };
     }
 
+    recordScanMetric('interaction', targetMedicines.slice(0, 3).join(' + '), Date.now() - startMs, {
+      model: usedModel,
+      success: true
+    });
+
     return res.json({
       medicinesChecked: targetMedicines,
       safetyStatus: result.safetyStatus || 'SAFE',
@@ -1198,14 +1324,20 @@ ${matchedIngredients.length > 0 ? `المواد الفعالة المعروفة 
     });
   } catch (error: any) {
     console.error('Error checking drug interactions:', error);
+    recordScanMetric('interaction', 'خطأ', Date.now() - startMs, {
+      model: 'error',
+      success: false,
+      error: error?.message
+    });
     return res.status(500).json({ error: error.message || 'حدث خطأ أثناء فحص تعارض الأدوية.' });
   }
 });
 
 // ----------------------------------------------------
-// 4. API: Prescription / Rx Analysis & Deciphering (Senior Clinical Pharmacist)
+// 5. API: Prescription / Rx Analysis & Deciphering (Structured Schema + Cache)
 // ----------------------------------------------------
 app.post('/api/analyze-prescription', async (req: Request, res: Response) => {
+  const startMs = Date.now();
   try {
     const imageBase64 = req.body.imageBase64 || req.body.image || req.body.base64Image;
     const mimeType = req.body.mimeType || 'image/jpeg';
@@ -1214,47 +1346,40 @@ app.post('/api/analyze-prescription', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'يرجى تزويد صورة الروشتة الطبية.' });
     }
 
-    const prompt = `
-أنت صيدلي إكلينيكي خبير في قراءة الوصفات الطبية (الروشتات) المكتوبة بخط اليد والمطبوعة.
-انظر إلى صورة الوصفة الطبية المرفقة واستخرج كل الأدوية المكتوبة فيها بدقة (حتى لو كان الخط يدوياً مائلاً أو مختصراً مثل: Rx Vigabatrin sachet 500mg أو Baclofen tab 10mg، وافهم اختصارات الجرعات مثل 1/2 tab، 1x1، x2، wk، وفك رموز التوقيع والطبيب ومدة العلاج).
-
-أرجع النتيجة بصيغة JSON فقط بهذا الهيكل الدقيق:
-{
-  "doctorOrClinicName": "اسم الطبيب أو العيادة المذكور في الروشتة (أو 'وصفة طبية')",
-  "prescriptionDate": "تاريخ الوصفة أو مدة العلاج المكتوبة (مثلاً: علاج 6 أشهر)",
-  "diagnosisOrNotesAr": "ملاحظات عامة أو مدة العلاج المكتوبة في الروشتة",
-  "overallConfidence": 92,
-  "elderlySummaryAr": "ملخص صوتي واضح ومطمئن باللغة العربية يشرح للمريض أو عائلته الأدوية الموجودة في الروشتة وطريقة أخذ كل دواء منها بالتفصيل",
-  "items": [
-    {
-      "id": "med-1",
-      "extractedName": "الاسم الإنجليزي للدواء والتركيز كما في الروشتة (مثال: Vigabatrin 500 mg Sachet)",
-      "arabicName": "اسم الدواء بالعربية (مثال: فيجاباترين 500 مجم أكياس)",
-      "activeIngredient": "المادة الفعالة العلمية",
-      "strength": "التركيز (مثال: 500 mg)",
-      "dosageFormAr": "الشكل الصيدلاني (أكياس / أقراص / شراب / كبسولات / حقن)",
-      "dosageAndFrequencyAr": "الجرعة وطريقة الاستخدام بالتفصيل كما كتبها الطبيب في الروشتة (مثال: نصف كيس 250 مجم مرتين يومياً، أو نصف قرص 5 مجم مرة يومياً لمدة أسبوع ثم مرتين يومياً)",
-      "durationAr": "مدة الاستخدام (مثال: حسب خطة الطبيب / 6 أشهر)",
-      "purposeAr": "لماذا يستخدم هذا الدواء باختصار ووضوح",
-      "importantWarningAr": "أهم نصيحة أو تحذير عند تناول هذا الدواء",
-      "alternatives": ["اسم بديل تجاري 1", "اسم بديل تجاري 2"],
-      "confidence": 90,
-      "needsPharmacistVerification": false
+    const cacheKey = getScanCacheKey('rx', imageBase64);
+    const cached = getCachedResult(cacheKey);
+    if (cached) {
+      recordScanMetric('prescription', `${cached.medicines?.length || 0} أدوية`, Date.now() - startMs, {
+        model: 'cache',
+        cached: true,
+        success: true
+      });
+      return res.json(cached);
     }
-  ]
-}
-`;
 
     let result: any = null;
     let visionErrorOccurred = false;
     let visionErrorMessage = '';
+    let usedModel = 'fallback';
 
     try {
-      result = await callGeminiVision(prompt, imageBase64, mimeType);
+      // Allow a small thinkingBudget (256) for messy handwriting while still staying super fast
+      const visionRes = await callGeminiVision(
+        PRESCRIPTION_STRUCTURED_PROMPT,
+        imageBase64,
+        mimeType,
+        {
+          responseSchema: PRESCRIPTION_RESPONSE_SCHEMA,
+          thinkingBudget: 256,
+          maxOutputTokens: 2560
+        }
+      );
+      result = visionRes.data;
+      usedModel = visionRes.model;
     } catch (visionErr: any) {
       visionErrorOccurred = true;
       visionErrorMessage = visionErr?.message || 'Vision analysis failed';
-      console.warn('Vision analysis failed for prescription, will format fallback:', visionErr);
+      console.warn('Vision analysis failed for prescription:', visionErr);
     }
 
     if (!result || typeof result !== 'object') {
@@ -1268,8 +1393,6 @@ app.post('/api/analyze-prescription', async (req: Request, res: Response) => {
     else if (Array.isArray(result.drugs)) rawItems = result.drugs;
     else if (result.prescription && Array.isArray(result.prescription.items)) rawItems = result.prescription.items;
     else if (result.prescription && Array.isArray(result.prescription.medicines)) rawItems = result.prescription.medicines;
-    else if (result.data && Array.isArray(result.data.items)) rawItems = result.data.items;
-    else if (result.data && Array.isArray(result.data.medicines)) rawItems = result.data.medicines;
     else if (Array.isArray(result)) rawItems = result;
 
     const normalizedMedicines = rawItems.map((m: any, idx: number) => {
@@ -1330,7 +1453,7 @@ app.post('/api/analyze-prescription', async (req: Request, res: Response) => {
       ? result.overallConfidence
       : (typeof result.confidenceScore === 'number' ? result.confidenceScore : (normalizedMedicines.length > 0 ? 90 : 30));
 
-    return res.json({
+    const finalPayload = {
       doctorName: docName,
       doctorOrClinicName: docName,
       clinicOrHospital: clinic,
@@ -1349,10 +1472,26 @@ app.post('/api/analyze-prescription', async (req: Request, res: Response) => {
       serverFallbackUsed: visionErrorOccurred,
       errorMessage: visionErrorMessage || undefined,
       timestamp: new Date().toISOString()
+    };
+
+    if (normalizedMedicines.length > 0) {
+      setCachedResult(cacheKey, finalPayload);
+    }
+
+    recordScanMetric('prescription', `${normalizedMedicines.length} أدوية`, Date.now() - startMs, {
+      model: usedModel,
+      success: !visionErrorOccurred && normalizedMedicines.length > 0,
+      error: visionErrorMessage || undefined
     });
+
+    return res.json(finalPayload);
   } catch (error: any) {
     console.error('Error analyzing prescription:', error);
-    // Return a structured JSON response instead of unhandled 500
+    recordScanMetric('prescription', 'خطأ خادم', Date.now() - startMs, {
+      model: 'error',
+      success: false,
+      error: error?.message
+    });
     return res.json({
       doctorName: '',
       doctorOrClinicName: '',
@@ -1376,11 +1515,11 @@ app.post('/api/analyze-prescription', async (req: Request, res: Response) => {
   }
 });
 
-
 // ----------------------------------------------------
-// 4. API: Barcode Search & Medicine Matching
+// 6. API: Barcode Search & Medicine Matching (Fixed double-parse bug + Local-First)
 // ----------------------------------------------------
 app.post('/api/search-barcode', async (req: Request, res: Response) => {
+  const startMs = Date.now();
   try {
     const rawBarcode = String(req.body.barcode || '').trim();
     if (!rawBarcode) {
@@ -1409,6 +1548,12 @@ app.post('/api/search-barcode', async (req: Request, res: Response) => {
         matchedMed.descriptionAr
       );
 
+      recordScanMetric('barcode', matchedMed.tradeNameAr, Date.now() - startMs, {
+        model: 'local-db',
+        cached: true,
+        success: true
+      });
+
       return res.json({
         detectedTradeName: matchedMed.tradeNameAr + (matchedMed.tradeNameEn ? ` (${matchedMed.tradeNameEn})` : ''),
         detectedActiveIngredient: active ? `${active.nameAr} (${active.nameEn})` : 'غير محدد بدقة',
@@ -1416,10 +1561,6 @@ app.post('/api/search-barcode', async (req: Request, res: Response) => {
         detectedStrength: matchedMed.strength,
         detectedDosageForm: matchedMed.dosageForm,
         drugClass: active?.drugClass,
-        mechanismOfAction: undefined,
-        drugInteractions: undefined,
-        specialPopulations: undefined,
-        storageAdvice: undefined,
         confidenceScore: 100,
         textClarity: 'high',
         rawOcrText: `Barcode: ${rawBarcode}`,
@@ -1441,30 +1582,23 @@ app.post('/api/search-barcode', async (req: Request, res: Response) => {
     }
 
     try {
-      const prompt = `
-أنت صيدلي إكلينيكي خبير. ابحث في قواعد بيانات الأدوية العالمية والمحلية (OpenFDA, GS1, EAN/UPC Database) عن الدواء صاحب الباركود: "${rawBarcode}".
-المطلوب إخراج النتيجة بتنسيق JSON حصراً:
-{
-  "tradeName": "الاسم التجاري للدواء إن وجد",
-  "activeIngredient": "المادة الفعالة",
-  "manufacturer": "الشركة المصنعة",
-  "strength": "التركيز",
-  "dosageForm": "الشكل الصيدلاني",
-  "indications": ["دواعي الاستعمال"],
-  "sideEffects": ["الآثار الجانبية"],
-  "safetyWarnings": ["تحذيرات السلامة"],
-  "howToTake": "طريقة الاستخدام",
-  "elderlyFriendlySummary": "ملخص مبسط"
-}
-`;
-      const aiResponse = await callGeminiText(prompt);
-      const parsed = parseGeminiJsonResponse(aiResponse);
+      const prompt = `أنت صيدلي إكلينيكي خبير. ابحث عن الدواء صاحب الباركود "${rawBarcode}" وأرجع JSON فقط بالحقول: tradeName, activeIngredient, manufacturer, strength, dosageForm, indications (array), sideEffects (array), safetyWarnings (array), howToTake, elderlyFriendlySummary.`;
+      const aiRes = await callGeminiText(prompt, {
+        thinkingBudget: 0,
+        maxOutputTokens: 1024
+      });
+      const parsed = aiRes.data;
 
       const personalSafetyAlerts = computePersonalSafetyAlerts(
         patientConditions,
         parsed.tradeName || '',
         parsed.activeIngredient || ''
       );
+
+      recordScanMetric('barcode', parsed.tradeName || rawBarcode, Date.now() - startMs, {
+        model: aiRes.model,
+        success: true
+      });
 
       return res.json({
         detectedTradeName: parsed.tradeName || `دواء مسجل بباركود (${rawBarcode})`,
@@ -1489,6 +1623,11 @@ app.post('/api/search-barcode', async (req: Request, res: Response) => {
         timestamp: new Date().toISOString()
       });
     } catch {
+      recordScanMetric('barcode', rawBarcode, Date.now() - startMs, {
+        model: 'not-found',
+        success: false,
+        error: 'غير مسجل'
+      });
       return res.status(404).json({
         error: `لم يتم العثور على دواء مسجل برقم الباركود: ${rawBarcode}. يمكنك تصوير علبة الدواء مباشرة بالكاميرا.`
       });
@@ -1499,13 +1638,16 @@ app.post('/api/search-barcode', async (req: Request, res: Response) => {
 });
 
 // ----------------------------------------------------
-// 5. API: Visitor Logging & Analytics
+// 7. API: Silent Visitor Logging & Protected Stats
 // ----------------------------------------------------
 app.post('/api/log-visit', (req: Request, res: Response) => {
   try {
     const rawIp = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
     const clientIp = rawIp.split(',')[0].trim();
+    const cleanIp = clientIp.startsWith('::ffff:') ? clientIp.replace('::ffff:', '') : clientIp;
     const userAgent = req.headers['user-agent'] || '';
+
+    activeSessionPings.set(cleanIp, Date.now());
 
     let device = 'كمبيوتر شخصي';
     if (/mobile/i.test(userAgent)) device = 'هاتف ذكي';
@@ -1524,8 +1666,8 @@ app.post('/api/log-visit', (req: Request, res: Response) => {
     stored.totalVisits += 1;
 
     if (!stored.ipSet) stored.ipSet = [];
-    if (!stored.ipSet.includes(clientIp)) {
-      stored.ipSet.push(clientIp);
+    if (!stored.ipSet.includes(cleanIp)) {
+      stored.ipSet.push(cleanIp);
       stored.uniqueVisitors += 1;
     }
 
@@ -1541,7 +1683,7 @@ app.post('/api/log-visit', (req: Request, res: Response) => {
     const logEntry: VisitorLogEntry = {
       id: `v-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       timestamp: new Date().toISOString(),
-      ip: clientIp.startsWith('::ffff:') ? clientIp.replace('::ffff:', '') : clientIp,
+      ip: cleanIp,
       country: req.body.country || 'ليبيا',
       device,
       browser,
@@ -1556,43 +1698,40 @@ app.post('/api/log-visit', (req: Request, res: Response) => {
     };
 
     stored.recentVisitors.unshift(logEntry);
-    if (stored.recentVisitors.length > 80) {
-      stored.recentVisitors = stored.recentVisitors.slice(0, 80);
+    if (stored.recentVisitors.length > 100) {
+      stored.recentVisitors = stored.recentVisitors.slice(0, 100);
     }
 
     saveStoredVisitorData(stored);
 
-    return res.json({
-      success: true,
-      totalVisits: stored.totalVisits,
-      uniqueVisitors: stored.uniqueVisitors
-    });
+    // Return minimal acknowledgement without exposing visitor counters publicly
+    return res.json({ success: true });
   } catch (err: any) {
     console.error('Error in log-visit:', err);
     return res.json({ success: false });
   }
 });
 
-app.get('/api/visitor-stats', (_req: Request, res: Response) => {
+// Protected legacy visitor-stats endpoint (requires admin password now)
+app.get('/api/visitor-stats', requireAdminAuth, (_req: Request, res: Response) => {
   try {
     const stored = getStoredVisitorData();
     const summary: VisitorStatsSummary = {
       totalVisits: stored.totalVisits,
       uniqueVisitors: stored.uniqueVisitors,
-      onlineNow: Math.floor(Math.random() * 4) + 4,
+      onlineNow: Math.max(1, activeSessionPings.size),
       totalScans: stored.totalScans,
       breakdown: stored.breakdown,
       recentVisitors: stored.recentVisitors
     };
     return res.json(summary);
-  } catch (err: any) {
+  } catch {
     return res.status(500).json({ error: 'Failed to read visitor stats' });
   }
 });
 
-
 // ----------------------------------------------------
-// 6. Vite Dev Server / Static Hosting
+// 8. Vite Dev Server / Static Hosting
 // ----------------------------------------------------
 async function startServer() {
   const distDir = path.join(process.cwd(), 'dist');
@@ -1600,15 +1739,11 @@ async function startServer() {
   const hasDist = fs.existsSync(distIndex);
 
   if (process.env.NODE_ENV === 'production' && hasDist) {
-    if (hasDist) {
-      app.use(express.static(distDir));
-      app.get('*', (_req, res) => {
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-        res.sendFile(distIndex);
-      });
-    } else {
-      console.warn('Production mode but dist folder not found. Please run "npm run build" first.');
-    }
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.sendFile(distIndex);
+    });
   } else {
     try {
       const { createServer: createViteServer } = await import('vite');
