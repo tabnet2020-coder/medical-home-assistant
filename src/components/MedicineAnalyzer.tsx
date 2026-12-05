@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Pill,
   ShieldAlert,
@@ -9,11 +9,9 @@ import {
   ArrowRightLeft,
   Search,
   Bookmark,
-  Share2,
   Info,
   Clock,
   ExternalLink,
-  ChevronDown,
   Sparkles,
   Volume2,
   VolumeX,
@@ -40,7 +38,7 @@ export const MedicineAnalyzer: React.FC<Props> = ({
   isSaved = false,
   onOpenMedicineDetail,
 }) => {
-  // Manual 3-letter fallback search state (Enforcing Document Section 5 Requirement)
+  // Manual 3-letter fallback search state (supports both low-confidence safety & manual LASA correction)
   const [manualQuery, setManualQuery] = useState('');
   const [showManualCorrection, setShowManualCorrection] = useState(
     result.confidenceScore < 80 || result.requiresConfirmation
@@ -49,13 +47,41 @@ export const MedicineAnalyzer: React.FC<Props> = ({
   // Audio speech synthesis state
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
 
-  // Cleanup speech when unmounting or changing result
+  // Sync manual correction visibility and cleanup speech when result changes
   useEffect(() => {
+    setShowManualCorrection(result.confidenceScore < 80 || result.requiresConfirmation);
     return () => {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };
+  }, [result]);
+
+  // Local-first enrichment for commercial alternatives using medicalDatabase
+  const enrichedAlternatives = useMemo(() => {
+    if (result.commercialAlternatives && result.commercialAlternatives.length > 0) {
+      return result.commercialAlternatives;
+    }
+
+    const ing = (result.detectedActiveIngredient || '').toLowerCase().trim();
+    if (!ing) return [];
+
+    const matchedIngredient = activeIngredientsList.find(
+      (ai) =>
+        ai.nameEn.toLowerCase().includes(ing) ||
+        ing.includes(ai.nameEn.toLowerCase()) ||
+        (result.detectedActiveIngredient && ai.nameAr.includes(result.detectedActiveIngredient))
+    );
+
+    if (!matchedIngredient) return [];
+
+    const detectedLower = (result.detectedTradeName || '').toLowerCase();
+    return medicinesList.filter(
+      (m) =>
+        m.activeIngredientId === matchedIngredient.id &&
+        m.tradeNameEn.toLowerCase() !== detectedLower &&
+        m.tradeNameAr.toLowerCase() !== detectedLower
+    );
   }, [result]);
 
   const handleToggleAudio = () => {
@@ -82,7 +108,7 @@ export const MedicineAnalyzer: React.FC<Props> = ({
 
     const utterance = new SpeechSynthesisUtterance(textToRead);
     utterance.lang = 'ar-SA';
-    utterance.rate = 0.9; // Calm and clear for elderly listeners
+    utterance.rate = 0.9;
 
     utterance.onend = () => {
       setIsPlayingAudio(false);
@@ -97,8 +123,8 @@ export const MedicineAnalyzer: React.FC<Props> = ({
   };
 
   const handleShareWhatsApp = () => {
-    const altsText = result.commercialAlternatives.length > 0
-      ? `\n🔄 *البدائل المتطابقة (متوفرة بالصيدليات):*\n${result.commercialAlternatives.slice(0, 3).map(a => `• ${a.tradeNameAr} (${a.manufacturer})`).join('\n')}`
+    const altsText = enrichedAlternatives.length > 0
+      ? `\n🔄 *البدائل المتطابقة (متوفرة بالصيدليات):*\n${enrichedAlternatives.slice(0, 3).map(a => `• ${a.tradeNameAr} (${a.manufacturer})`).join('\n')}`
       : '';
 
     const text = `💊 *معلومات دواء من المساعد الطبي المنزلي*
@@ -117,7 +143,7 @@ ${altsText}
     window.open(url, '_blank');
   };
 
-  // Filter medicines based on 3-letter input or more
+  // Filter medicines based on 2+ letter input
   const matchingSuggestions = manualQuery.trim().length >= 2
     ? medicinesList.filter(
         m =>
@@ -127,28 +153,25 @@ ${altsText}
       )
     : [];
 
-  const confidenceColor =
-    result.confidenceScore >= 85
-      ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
-      : result.confidenceScore >= 75
-      ? 'text-amber-700 bg-amber-50 border-amber-200'
-      : 'text-red-700 bg-red-50 border-red-200';
-
   const isLowConfidence = result.confidenceScore < 80;
 
   return (
     <div className="space-y-6">
-      {/* LOW CONFIDENCE ALERT & 3-LETTER MANUAL SEARCH FALLBACK (CRITICAL SAFETY SECTION 5) */}
-      {isLowConfidence && (
+      {/* LOW CONFIDENCE ALERT OR MANUAL LASA CORRECTION SEARCH */}
+      {(isLowConfidence || showManualCorrection) && (
         <div className="p-4 sm:p-5 bg-amber-50 border border-amber-300 rounded-2xl text-amber-900 shadow-xs space-y-3">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
             <div className="flex-1">
               <h3 className="font-bold text-sm text-amber-950">
-                تنبيه أمان: دقة القراءة البصرية أقل من 80% ({result.confidenceScore}%)
+                {isLowConfidence
+                  ? `تنبيه أمان: دقة القراءة البصرية أقل من 80% (${result.confidenceScore}%)`
+                  : 'تأكيد أو تصحيح اسم الدواء يدوياً (لحماية مطابقة الأدوية المتشابهة)'}
               </h3>
               <p className="text-xs text-amber-800 mt-1 leading-5">
-                وفقاً لبروتوكول السلامة الطبية وإدارة المخاطر، لتجنب تخمين اسم دواء خاطئ نظراً لعدم وضوح الإضاءة أو الخط، يرجى إعادة التصوير أو تأكيد اسم الدواء بإدخال أول 3 أحرف أدناه.
+                {isLowConfidence
+                  ? 'وفقاً لبروتوكول السلامة الطبية وإدارة المخاطر، لتجنب تخمين اسم دواء خاطئ نظراً لعدم وضوح الإضاءة أو الخط، يرجى إعادة التصوير أو تأكيد اسم الدواء بإدخال أول 3 أحرف أدناه.'
+                  : 'إذا كان اسم الدواء المقروء يختلف عن العلبة التي بيدك، اكتب أول 3 أحرف لاختيار الدواء الصحيح مباشرة من القاعدة المحلية.'}
               </p>
             </div>
           </div>
@@ -169,7 +192,7 @@ ${altsText}
               {manualQuery && (
                 <button
                   onClick={() => setManualQuery('')}
-                  className="absolute left-3 top-2.5 text-xs text-slate-400 hover:text-slate-600"
+                  className="absolute left-3 top-2.5 text-xs text-slate-400 hover:text-slate-600 cursor-pointer"
                 >
                   مسح
                 </button>
@@ -184,6 +207,7 @@ ${altsText}
                     onClick={() => {
                       onSelectAlternative(med);
                       setManualQuery('');
+                      setShowManualCorrection(false);
                     }}
                     className="p-2.5 hover:bg-emerald-50 text-right cursor-pointer transition-colors flex items-center justify-between"
                   >
@@ -237,7 +261,6 @@ ${altsText}
 
           {/* Confidence Badge & Quick Actions */}
           <div className="flex flex-wrap items-center gap-2">
-            {/* Audio Speech Synthesis Button */}
             <button
               onClick={handleToggleAudio}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-bold text-xs transition-all cursor-pointer shadow-xs ${
@@ -260,7 +283,6 @@ ${altsText}
               )}
             </button>
 
-            {/* WhatsApp Share Button */}
             <button
               onClick={handleShareWhatsApp}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#25D366] hover:bg-[#20ba5a] text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
@@ -268,6 +290,15 @@ ${altsText}
             >
               <MessageCircle className="w-4 h-4" />
               <span>مشاركة عبر واتساب</span>
+            </button>
+
+            <button
+              onClick={() => setShowManualCorrection(prev => !prev)}
+              className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
+              title="تصحيح اسم الدواء يدوياً إن كان متشابهاً مع دواء آخر"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>تصحيح الدواء</span>
             </button>
 
             {result.matchedMedicine && onOpenMedicineDetail && (
@@ -291,7 +322,10 @@ ${altsText}
             </div>
 
             <button
-              onClick={() => onSaveResult(result)}
+              onClick={() => onSaveResult({
+                ...result,
+                commercialAlternatives: enrichedAlternatives
+              })}
               title={isSaved ? 'تم الحفظ في السجل' : 'حفظ في السجل'}
               className={`p-2 rounded-xl transition-all cursor-pointer ${
                 isSaved ? 'bg-white text-emerald-800' : 'bg-white/15 hover:bg-white/25 text-white'
@@ -302,7 +336,7 @@ ${altsText}
           </div>
         </div>
 
-        {/* ELDERLY-FRIENDLY PROMINENT CARD (بطاقة مخصصة لكبار السن والعائلة) */}
+        {/* ELDERLY-FRIENDLY PROMINENT CARD */}
         {(result.elderlyFriendlySummary || result.howToTake || result.expiryDate || result.handwrittenNotes) && (
           <div className="p-4 sm:p-5 bg-gradient-to-r from-amber-50/90 via-emerald-50/50 to-teal-50/60 border-b border-amber-200/60 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
@@ -329,7 +363,6 @@ ${altsText}
               </button>
             </div>
 
-            {/* Personal Safety Alerts based on Patient Health Conditions */}
             {result.personalSafetyAlerts && result.personalSafetyAlerts.length > 0 && (
               <div className="p-4 rounded-xl bg-rose-50 border-2 border-rose-400 text-rose-950 shadow-xs space-y-2 animate-in fade-in duration-150">
                 <div className="flex items-center gap-2 font-black text-xs sm:text-sm text-rose-900">
@@ -349,7 +382,6 @@ ${altsText}
               </div>
             )}
 
-            {/* Handwritten pharmacist notes alert (إرشادات الصيدلي المكتوبة بخط اليد على العلبة) */}
             {result.handwrittenNotes && (
               <div className="p-4 rounded-xl bg-gradient-to-r from-amber-100 via-yellow-100 to-amber-50 border-2 border-amber-400 text-amber-950 shadow-xs space-y-2 animate-in fade-in duration-150">
                 <div className="flex items-center gap-2 font-black text-xs sm:text-sm text-amber-950">
@@ -368,7 +400,6 @@ ${altsText}
             )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {/* Summary for elderly */}
               {result.elderlyFriendlySummary && (
                 <div className="p-3.5 rounded-xl bg-white border border-amber-200 shadow-2xs space-y-1">
                   <span className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
@@ -381,7 +412,6 @@ ${altsText}
                 </div>
               )}
 
-              {/* How to take */}
               {result.howToTake && (
                 <div className="p-3.5 rounded-xl bg-white border border-emerald-200 shadow-2xs space-y-1">
                   <span className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
@@ -395,7 +425,6 @@ ${altsText}
               )}
             </div>
 
-            {/* Expiry date card */}
             {result.expiryDate && (
               <div className="p-2.5 px-3.5 rounded-xl bg-white/90 border border-slate-200 flex items-center justify-between text-xs text-slate-700">
                 <span className="flex items-center gap-2 font-medium">
@@ -412,7 +441,6 @@ ${altsText}
 
         {/* Essential Specs Grid */}
         <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x sm:divide-x-reverse divide-slate-100 border-b border-slate-100 bg-slate-50/50">
-          {/* Active Ingredient */}
           <div className="p-4 sm:p-5">
             <span className="text-[11px] font-semibold text-slate-500 flex items-center gap-1 mb-1">
               <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
@@ -428,7 +456,6 @@ ${altsText}
             )}
           </div>
 
-          {/* Manufacturer */}
           <div className="p-4 sm:p-5">
             <span className="text-[11px] font-semibold text-slate-500 flex items-center gap-1 mb-1">
               <Building className="w-3.5 h-3.5 text-slate-400" />
@@ -439,7 +466,6 @@ ${altsText}
             </p>
           </div>
 
-          {/* Prescription Status */}
           <div className="p-4 sm:p-5">
             <span className="text-[11px] font-semibold text-slate-500 flex items-center gap-1 mb-1">
               <ShieldAlert className="w-3.5 h-3.5 text-slate-400" />
@@ -455,7 +481,6 @@ ${altsText}
 
         {/* Detailed Medical Information Panels */}
         <div className="p-5 sm:p-6 space-y-6">
-          {/* Mechanism of Action */}
           {result.mechanismOfAction && (
             <div className="p-4 bg-teal-50/50 border border-teal-100 rounded-2xl text-xs space-y-1.5">
               <h4 className="font-bold text-teal-950 flex items-center gap-1.5">
@@ -468,7 +493,6 @@ ${altsText}
             </div>
           )}
 
-          {/* Indications (دواعي الاستعمال) */}
           <div>
             <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2 mb-3">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
@@ -487,7 +511,6 @@ ${altsText}
             </div>
           </div>
 
-          {/* Drug & Food Interactions */}
           {result.drugInteractions && result.drugInteractions.length > 0 && (
             <div>
               <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2 mb-3">
@@ -508,7 +531,6 @@ ${altsText}
             </div>
           )}
 
-          {/* Side Effects (الآثار الجانبية) */}
           <div>
             <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2 mb-3">
               <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
@@ -527,7 +549,6 @@ ${altsText}
             </div>
           </div>
 
-          {/* Special Populations & Storage advice */}
           {(result.specialPopulations || result.storageAdvice) && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               {result.specialPopulations && (
@@ -545,7 +566,6 @@ ${altsText}
             </div>
           )}
 
-          {/* Warnings & Safety Tips (تحذيرات وموانع الاستعمال) */}
           <div className="p-4 bg-red-50/60 border border-red-200/80 rounded-2xl text-xs space-y-2">
             <h4 className="font-bold text-red-900 flex items-center gap-1.5 text-xs sm:text-sm">
               <ShieldAlert className="w-4 h-4 text-red-600 shrink-0" />
@@ -562,7 +582,7 @@ ${altsText}
         </div>
       </div>
 
-      {/* COMMERCIAL ALTERNATIVES CARD (Document Section 1 & Section 3 Key Requirement) */}
+      {/* COMMERCIAL ALTERNATIVES CARD */}
       <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
         <div className="p-5 sm:p-6 border-b border-slate-100 bg-slate-50/50 flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -575,21 +595,20 @@ ${altsText}
             </p>
           </div>
           <span className="px-3 py-1 bg-emerald-100 text-emerald-800 text-xs font-bold rounded-full">
-            {result.commercialAlternatives.length} بدائل مطابقة
+            {enrichedAlternatives.length} بدائل مطابقة
           </span>
         </div>
 
         <div className="p-5 sm:p-6">
-          {result.commercialAlternatives.length > 0 ? (
+          {enrichedAlternatives.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {result.commercialAlternatives.map(alt => (
+              {enrichedAlternatives.map(alt => (
                 <div
                   key={alt.id}
                   onClick={() => onOpenMedicineDetail ? onOpenMedicineDetail(alt) : onSelectAlternative(alt)}
                   className="border border-slate-200 hover:border-emerald-500 hover:shadow-lg rounded-2xl p-4 bg-white transition-all flex flex-col justify-between group cursor-pointer"
                 >
                   <div className="space-y-3">
-                    {/* Visual Packaging thumbnail */}
                     <div className="overflow-hidden rounded-xl">
                       <MedicinePackagingVisual medicine={alt} size="sm" className="w-full" />
                     </div>

@@ -1,16 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
-  FileSpreadsheet,
   CheckCircle2,
   AlertTriangle,
   ArrowUpRight,
   ArrowDownRight,
   Bookmark,
-  SlidersHorizontal,
   Info,
   Edit2,
   Check,
-  ShieldCheck,
   HeartPulse,
   Activity,
   Volume2,
@@ -26,6 +23,12 @@ interface Props {
   onUpdateItemValue?: (testId: string, newValue: number) => void;
 }
 
+const isAbnormalStatus = (status: LabStatus) =>
+  status === 'HIGH' ||
+  status === 'LOW' ||
+  status === 'CRITICAL_HIGH' ||
+  status === 'CRITICAL_LOW';
+
 export const LabAnalyzer: React.FC<Props> = ({
   result,
   onSaveResult,
@@ -36,6 +39,56 @@ export const LabAnalyzer: React.FC<Props> = ({
   const [editingTestId, setEditingTestId] = useState<string | null>(null);
   const [editValueText, setEditValueText] = useState('');
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
+
+  // Deterministic local math verification layer to prevent AI range-classification errors
+  const verifiedData = useMemo(() => {
+    let normalCount = 0;
+    let highCount = 0;
+    let lowCount = 0;
+
+    const verifiedTests = result.tests.map((item) => {
+      const rawStr = String(item.extractedValue ?? '').replace(/,/g, '').trim();
+      const numVal =
+        typeof item.numericValue === 'number' && !Number.isNaN(item.numericValue)
+          ? item.numericValue
+          : parseFloat(rawStr);
+
+      const min =
+        typeof item.minValue === 'number'
+          ? item.minValue
+          : item.refData?.minValue ?? null;
+      const max =
+        typeof item.maxValue === 'number'
+          ? item.maxValue
+          : item.refData?.maxValue ?? null;
+
+      let status: LabStatus = item.status;
+
+      if (!Number.isNaN(numVal) && min !== null && max !== null && min < max) {
+        const span = max - min;
+        if (numVal > max) {
+          status = numVal > max + span * 0.5 ? 'CRITICAL_HIGH' : 'HIGH';
+        } else if (numVal < min) {
+          status = numVal < min - span * 0.5 ? 'CRITICAL_LOW' : 'LOW';
+        } else {
+          status = 'NORMAL';
+        }
+      }
+
+      if (status === 'NORMAL') normalCount++;
+      else if (status === 'HIGH' || status === 'CRITICAL_HIGH') highCount++;
+      else if (status === 'LOW' || status === 'CRITICAL_LOW') lowCount++;
+
+      return { ...item, status };
+    });
+
+    return {
+      tests: verifiedTests,
+      normalCount,
+      highCount,
+      lowCount
+    };
+  }, [result.tests]);
 
   useEffect(() => {
     return () => {
@@ -71,27 +124,36 @@ export const LabAnalyzer: React.FC<Props> = ({
   };
 
   const handleShareWhatsApp = () => {
-    const abnormal = result.tests.filter(t => t.status === 'HIGH' || t.status === 'LOW');
+    const abnormal = verifiedData.tests.filter(t => isAbnormalStatus(t.status));
     const abnormalList = abnormal.length > 0
-      ? `\n⚠️ *القيم غير الطبيعية الملاحظة:*\n${abnormal.map(t => `• ${t.testName}: ${t.extractedValue} ${t.extractedUnit} (${t.status === 'HIGH' ? 'مرتفع' : 'منخفض'})`).join('\n')}`
+      ? `\n⚠️ *القيم غير الطبيعية الملاحظة:*\n${abnormal.map(t => {
+          const label = t.status === 'CRITICAL_HIGH'
+            ? 'مرتفع جداً'
+            : t.status === 'HIGH'
+            ? 'مرتفع'
+            : t.status === 'CRITICAL_LOW'
+            ? 'منخفض جداً'
+            : 'منخفض';
+          return `• ${t.testName}: ${t.extractedValue} ${t.extractedUnit || ''} (${label})`;
+        }).join('\n')}`
       : '\n✅ كافة الفحوصات المستخرجة ضمن النطاق الطبيعي.';
 
     const text = `📋 *ملخص نتائج التحاليل الطبية*
-*إجمالي الفحوصات:* ${result.tests.length} (طبيعي: ${result.normalCount} | مرتفع: ${result.highCount} | منخفض: ${result.lowCount})
+*إجمالي الفحوصات:* ${verifiedData.tests.length} (طبيعي: ${verifiedData.normalCount} | مرتفع: ${verifiedData.highCount} | منخفض: ${verifiedData.lowCount})
 ${abnormalList}
 
 📌 *التلخيص العام:*
 ${result.overallSummaryAr}
 
-— تم استخراج النتائج عبر تطبيق المساعد الطبي المنزلي`;
+— تم استخراج النتائج وتدقيقها عبر تطبيق المساعد الطبي المنزلي`;
 
     const url = `https://wa.me/?text=${encodeURIComponent(text)}`;
     window.open(url, '_blank');
   };
 
   // Filtering tests
-  const filteredTests = result.tests.filter(item => {
-    if (filter === 'abnormal') return item.status === 'HIGH' || item.status === 'LOW';
+  const filteredTests = verifiedData.tests.filter(item => {
+    if (filter === 'abnormal') return isAbnormalStatus(item.status);
     if (filter === 'cbc') return item.refData?.category === 'cbc';
     if (filter === 'lipids') return item.refData?.category === 'lipids';
     if (filter === 'sugar') return item.refData?.category === 'blood_sugar';
@@ -122,16 +184,28 @@ ${result.overallSummaryAr}
             <span>طبيعي</span>
           </span>
         );
-      case 'HIGH':
       case 'CRITICAL_HIGH':
+        return (
+          <span className="px-2.5 py-1 text-xs font-bold rounded-lg bg-red-600 text-white border border-red-700 flex items-center gap-1">
+            <ArrowUpRight className="w-3.5 h-3.5 text-white" />
+            <span>مرتفع جداً</span>
+          </span>
+        );
+      case 'HIGH':
         return (
           <span className="px-2.5 py-1 text-xs font-bold rounded-lg bg-rose-100 text-rose-800 border border-rose-300 flex items-center gap-1">
             <ArrowUpRight className="w-3.5 h-3.5 text-rose-600" />
             <span>مرتفع</span>
           </span>
         );
-      case 'LOW':
       case 'CRITICAL_LOW':
+        return (
+          <span className="px-2.5 py-1 text-xs font-bold rounded-lg bg-amber-600 text-white border border-amber-700 flex items-center gap-1">
+            <ArrowDownRight className="w-3.5 h-3.5 text-white" />
+            <span>منخفض جداً</span>
+          </span>
+        );
+      case 'LOW':
         return (
           <span className="px-2.5 py-1 text-xs font-bold rounded-lg bg-amber-100 text-amber-800 border border-amber-300 flex items-center gap-1">
             <ArrowDownRight className="w-3.5 h-3.5 text-amber-600" />
@@ -149,7 +223,6 @@ ${result.overallSummaryAr}
 
   // Helper to render relative bar indicator for quantitative tests
   const renderRangeBar = (item: ParsedLabItem) => {
-    // Only render visual range bar if the test is numeric and has valid min/max numbers
     const numVal = typeof item.numericValue === 'number'
       ? item.numericValue
       : (typeof item.extractedValue === 'number' ? item.extractedValue : parseFloat(String(item.extractedValue)));
@@ -161,7 +234,6 @@ ${result.overallSummaryAr}
 
     if (min === null || max === null || min >= max) return null;
 
-    // Normalize to 0 - 100 percentage
     const span = max - min;
     const leftMargin = min - span * 0.4;
     const rightMargin = max + span * 0.4;
@@ -178,15 +250,17 @@ ${result.overallSummaryAr}
     return (
       <div className="mt-2 space-y-1">
         <div className="relative h-2 w-full bg-slate-200 rounded-full overflow-hidden">
-          {/* Normal Zone (Green) */}
           <div
             className="absolute top-0 bottom-0 bg-emerald-400/80 rounded-full"
             style={{ right: `${normalStart}%`, width: `${normalWidth}%` }}
           />
-          {/* Pointer needle for user value */}
           <div
             className={`absolute top-0 bottom-0 w-2.5 -ml-1 rounded-full shadow-md ${
-              item.status === 'NORMAL' ? 'bg-emerald-700' : item.status === 'HIGH' ? 'bg-rose-600' : 'bg-amber-600'
+              item.status === 'NORMAL'
+                ? 'bg-emerald-700'
+                : item.status === 'HIGH' || item.status === 'CRITICAL_HIGH'
+                ? 'bg-rose-600'
+                : 'bg-amber-600'
             }`}
             style={{ right: `${percentage}%` }}
           />
@@ -215,7 +289,7 @@ ${result.overallSummaryAr}
                   تقرير تحاليل طبية معملية
                 </span>
                 <span className="text-xs text-teal-100">
-                  {result.tests.length} فحص مستخرج
+                  {verifiedData.tests.length} فحص مستخرج ومدقق حسابياً
                 </span>
               </div>
               <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight mt-1">
@@ -225,7 +299,6 @@ ${result.overallSummaryAr}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Audio Speech Button */}
             <button
               onClick={handleToggleAudio}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-bold text-xs transition-all cursor-pointer shadow-xs ${
@@ -248,7 +321,6 @@ ${result.overallSummaryAr}
               )}
             </button>
 
-            {/* WhatsApp Share Button */}
             <button
               onClick={handleShareWhatsApp}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#25D366] hover:bg-[#20ba5a] text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
@@ -264,7 +336,13 @@ ${result.overallSummaryAr}
             </div>
 
             <button
-              onClick={() => onSaveResult(result)}
+              onClick={() => onSaveResult({
+                ...result,
+                tests: verifiedData.tests,
+                normalCount: verifiedData.normalCount,
+                highCount: verifiedData.highCount,
+                lowCount: verifiedData.lowCount
+              })}
               title={isSaved ? 'تم الحفظ في السجل' : 'حفظ في السجل'}
               className={`p-2 rounded-xl transition-all cursor-pointer ${
                 isSaved ? 'bg-white text-teal-900' : 'bg-white/15 hover:bg-white/25 text-white'
@@ -279,15 +357,15 @@ ${result.overallSummaryAr}
         <div className="grid grid-cols-3 divide-x divide-x-reverse divide-slate-100 border-b border-slate-100 bg-slate-50/50">
           <div className="p-4 text-center">
             <span className="text-xs text-slate-500 font-medium">نتائج طبيعية (سليمة)</span>
-            <p className="text-2xl font-extrabold text-emerald-600 mt-0.5">{result.normalCount}</p>
+            <p className="text-2xl font-extrabold text-emerald-600 mt-0.5">{verifiedData.normalCount}</p>
           </div>
           <div className="p-4 text-center">
             <span className="text-xs text-slate-500 font-medium">نتائج مرتفعة (فوق الحد)</span>
-            <p className="text-2xl font-extrabold text-rose-600 mt-0.5">{result.highCount}</p>
+            <p className="text-2xl font-extrabold text-rose-600 mt-0.5">{verifiedData.highCount}</p>
           </div>
           <div className="p-4 text-center">
             <span className="text-xs text-slate-500 font-medium">نتائج منخفضة (تحت الحد)</span>
-            <p className="text-2xl font-extrabold text-amber-600 mt-0.5">{result.lowCount}</p>
+            <p className="text-2xl font-extrabold text-amber-600 mt-0.5">{verifiedData.lowCount}</p>
           </div>
         </div>
 
@@ -330,7 +408,6 @@ ${result.overallSummaryAr}
 
       {/* FILTER BAR & VERIFICATION NOTICE */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        {/* Category & Status Filter Tabs */}
         <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl overflow-x-auto max-w-full">
           <button
             onClick={() => setFilter('all')}
@@ -338,7 +415,7 @@ ${result.overallSummaryAr}
               filter === 'all' ? 'bg-white text-teal-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            الكل ({result.tests.length})
+            الكل ({verifiedData.tests.length})
           </button>
           <button
             onClick={() => setFilter('abnormal')}
@@ -346,7 +423,7 @@ ${result.overallSummaryAr}
               filter === 'abnormal' ? 'bg-white text-rose-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            غير الطبيعي فقط ({result.highCount + result.lowCount})
+            غير الطبيعي فقط ({verifiedData.highCount + verifiedData.lowCount})
           </button>
           <button
             onClick={() => setFilter('cbc')}
@@ -390,10 +467,9 @@ ${result.overallSummaryAr}
           </button>
         </div>
 
-        {/* Verification reminder */}
         <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
           <Info className="w-3.5 h-3.5 text-slate-400" />
-          <span>يمكنك الضغط على أي نتيجة لتعديلها يدوياً إن لزم الأمر.</span>
+          <span>يمكنك الضغط على أي نتيجة لتعديلها يدوياً وإعادة التقييم فوراً.</span>
         </div>
       </div>
 
@@ -405,7 +481,7 @@ ${result.overallSummaryAr}
             className={`bg-white rounded-2xl border p-5 transition-all shadow-xs ${
               item.status === 'NORMAL'
                 ? 'border-slate-200/80 hover:border-emerald-300'
-                : item.status === 'HIGH'
+                : item.status === 'HIGH' || item.status === 'CRITICAL_HIGH'
                 ? 'border-rose-200 bg-rose-50/10 hover:border-rose-400'
                 : 'border-amber-200 bg-amber-50/10 hover:border-amber-400'
             }`}
@@ -425,7 +501,6 @@ ${result.overallSummaryAr}
                 </p>
               </div>
 
-              {/* Status Badge & Extracted Value */}
               <div className="flex items-center gap-3">
                 {getStatusBadge(item.status)}
 
@@ -471,16 +546,13 @@ ${result.overallSummaryAr}
               </div>
             </div>
 
-            {/* Visual Range Needle Bar */}
             {renderRangeBar(item)}
 
-            {/* Simplified Explanation & Home Advice */}
             <div className="mt-3.5 pt-3.5 border-t border-slate-100 text-xs space-y-2.5">
               <p className="text-slate-700 leading-relaxed font-medium">
                 {item.simplifiedExplanationAr}
               </p>
 
-              {/* Causes of Elevation or Decrease */}
               {(item.causesOfElevation || item.causesOfDecrease) && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
                   {item.causesOfElevation && (
@@ -504,7 +576,6 @@ ${result.overallSummaryAr}
                 </div>
               )}
 
-              {/* Lifestyle & Clinical Guidance */}
               {(item.lifestyleAdvice || (item.refData && item.refData.homeAdviceAr)) && (
                 <div className="p-2.5 bg-emerald-50/50 rounded-xl text-[11px] text-emerald-950 flex items-start gap-2 border border-emerald-100">
                   <HeartPulse className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />

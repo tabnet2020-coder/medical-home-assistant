@@ -7,7 +7,6 @@ import {
   Share2,
   Bookmark,
   Sparkles,
-  ShieldCheck,
   Stethoscope,
   Building2,
   Calendar,
@@ -16,12 +15,13 @@ import {
   HelpCircle,
   Pill,
   RefreshCw,
-  CheckCircle2
+  ShieldAlert
 } from 'lucide-react';
 import {
   PrescriptionAnalysisResult,
   PrescribedMedicineItem
 } from '../types';
+import { medicinesList } from '../data/medicalDatabase';
 import { ImageCaptureAndEnhancer } from './ImageCaptureAndEnhancer';
 
 interface Props {
@@ -29,18 +29,100 @@ interface Props {
   initialResult?: PrescriptionAnalysisResult | null;
 }
 
+// Fast in-memory cache to avoid re-scanning the same prescription image
+const rxCache = new Map<string, PrescriptionAnalysisResult>();
+
+const quickImageKey = (b64: string) =>
+  `${b64.length}:${b64.slice(0, 64)}:${b64.slice(-64)}`;
+
+// Local pharmaceutical audit: cross-check extracted drugs with local DB & detect duplicate active ingredients
+function enrichAndAuditPrescription(
+  data: PrescriptionAnalysisResult
+): { audited: PrescriptionAnalysisResult; duplicateWarnings: string[] } {
+  const rawList: PrescribedMedicineItem[] = data.items || data.medicines || data.medications || [];
+  const ingredientMap = new Map<string, string[]>();
+
+  const enriched = rawList.map((item) => {
+    const queryNames = [
+      item.nameEn,
+      item.tradeName,
+      item.extractedName,
+      item.name,
+      item.nameAr,
+      item.arabicName
+    ]
+      .filter(Boolean)
+      .map((s) => String(s).toLowerCase().trim());
+
+    const matched = medicinesList.find((m) =>
+      queryNames.some(
+        (q) =>
+          q.length >= 3 &&
+          (m.tradeNameEn.toLowerCase().includes(q) ||
+            q.includes(m.tradeNameEn.toLowerCase()) ||
+            m.tradeNameAr.includes(q))
+      )
+    );
+
+    const activeIng = (
+      item.activeIngredient ||
+      matched?.activeIngredientId ||
+      ''
+    ).trim();
+
+    if (activeIng) {
+      const key = activeIng.toLowerCase();
+      const display = item.nameAr || item.arabicName || item.nameEn || item.tradeName || 'دواء';
+      ingredientMap.set(key, [...(ingredientMap.get(key) || []), display]);
+    }
+
+    return {
+      ...item,
+      activeIngredient: item.activeIngredient || matched?.activeIngredientId,
+      needsPharmacistVerification:
+        item.needsPharmacistVerification ?? !matched
+    };
+  });
+
+  const duplicateWarnings: string[] = [];
+  ingredientMap.forEach((meds, ing) => {
+    if (meds.length > 1) {
+      duplicateWarnings.push(
+        `تنبيه تكرار مادة فعالة (${ing}): موجودة في أكثر من دواء بالروشتة (${meds.join(' + ')}). راجع الصيدلي لتجنب الجرعة المضاعفة.`
+      );
+    }
+  });
+
+  return {
+    audited: { ...data, medicines: enriched, items: enriched },
+    duplicateWarnings
+  };
+}
+
 export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResult }) => {
   const [result, setResult] = useState<PrescriptionAnalysisResult | null>(initialResult || null);
   const [isLoading, setIsLoading] = useState(false);
+  const [loadingStage, setLoadingStage] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [duplicateWarnings, setDuplicateWarnings] = useState<string[]>([]);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
 
   useEffect(() => {
     if (initialResult) {
-      setResult(initialResult);
+      const { audited, duplicateWarnings: dups } = enrichAndAuditPrescription(initialResult);
+      setResult(audited);
+      setDuplicateWarnings(dups);
     }
   }, [initialResult]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   // Demo Prescriptions for instant demonstration
   const samplePrescriptions = [
@@ -160,14 +242,34 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
       return;
     }
 
+    // Instant cache hit for repeated scans
+    const cacheKey = quickImageKey(base64Image);
+    const cached = rxCache.get(cacheKey);
+    if (cached) {
+      const { audited, duplicateWarnings: dups } = enrichAndAuditPrescription(cached);
+      setResult(audited);
+      setDuplicateWarnings(dups);
+      setError(null);
+      return;
+    }
+
     setIsLoading(true);
     setError(null);
     setIsSaved(false);
+    setDuplicateWarnings([]);
+    setLoadingStage('جاري إرسال الصورة المضغوطة للخادم...');
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const stageTimer = setTimeout(() => {
+      setLoadingStage('جاري قراءة خط الطبيب وتدقيق الأدوية والجرعات...');
+    }, 3500);
 
     try {
       const response = await fetch('/api/analyze-prescription', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           imageBase64: base64Image,
           mimeType: 'image/jpeg',
@@ -181,12 +283,22 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
       }
 
       const data: PrescriptionAnalysisResult = await response.json();
-      setResult(data);
+      rxCache.set(cacheKey, data);
+      const { audited, duplicateWarnings: dups } = enrichAndAuditPrescription(data);
+      setResult(audited);
+      setDuplicateWarnings(dups);
     } catch (err: any) {
       console.error('Error analyzing prescription:', err);
-      setError(err.message || 'حدث خطأ أثناء قراءة الروشتة الطبية.');
+      if (err.name === 'AbortError') {
+        setError('استغرق الخادم وقتاً أطول من المعتاد (قد يكون في وضع السكون). اضغط مرة أخرى وسيتم الفحص فوراً.');
+      } else {
+        setError(err.message || 'حدث خطأ أثناء قراءة الروشتة الطبية.');
+      }
     } finally {
+      clearTimeout(timeoutId);
+      clearTimeout(stageTimer);
       setIsLoading(false);
+      setLoadingStage('');
     }
   };
 
@@ -266,6 +378,7 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
               onClick={() => {
                 setResult(null);
                 setError(null);
+                setDuplicateWarnings([]);
               }}
               className="px-4 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer"
             >
@@ -274,6 +387,14 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
           )}
         </div>
       </div>
+
+      {/* Loading Stage Indicator */}
+      {isLoading && loadingStage && (
+        <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-xl text-indigo-900 text-xs font-bold flex items-center gap-2.5">
+          <RefreshCw className="w-4 h-4 text-indigo-600 animate-spin shrink-0" />
+          <span>{loadingStage}</span>
+        </div>
+      )}
 
       {/* Error Message */}
       {error && (
@@ -302,7 +423,13 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
               {samplePrescriptions.map((sample) => (
                 <button
                   key={sample.id}
-                  onClick={() => setResult(sample.data as PrescriptionAnalysisResult)}
+                  onClick={() => {
+                    const { audited, duplicateWarnings: dups } = enrichAndAuditPrescription(
+                      sample.data as PrescriptionAnalysisResult
+                    );
+                    setResult(audited);
+                    setDuplicateWarnings(dups);
+                  }}
                   className="text-right p-3.5 rounded-xl border border-indigo-100 bg-indigo-50/40 hover:bg-indigo-50 hover:border-indigo-300 transition-all cursor-pointer flex items-center justify-between"
                 >
                   <div>
@@ -322,7 +449,6 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
       ) : (
         /* Results View */
         <div className="space-y-5 animate-in fade-in duration-300">
-          
           {/* 1. Header Summary Card with Doctor Info & Action Buttons */}
           <div className="bg-white rounded-2xl border border-slate-200/80 p-5 sm:p-6 shadow-xs space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
@@ -394,7 +520,6 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
               </div>
             </div>
 
-            {/* Diagnosis notes if found */}
             {(result.diagnosisNotes || result.diagnosisOrNotesAr) && (
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs text-slate-700">
                 <strong className="text-slate-900 ml-1">التشخيص أو الملاحظات الطبية:</strong>
@@ -402,6 +527,19 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
               </div>
             )}
           </div>
+
+          {/* Duplicate Active Ingredient Alert */}
+          {duplicateWarnings.length > 0 && (
+            <div className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-4 sm:p-5 flex items-start gap-3 text-rose-950">
+              <ShieldAlert className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+              <div className="text-xs sm:text-sm space-y-1">
+                <strong className="font-black block">تحذير تدقيق صيدلاني (تكرار مادة فعالة):</strong>
+                {duplicateWarnings.map((warn, i) => (
+                  <p key={i} className="leading-relaxed font-medium">{warn}</p>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* 2. Mandatory Pharmacist Confirmation Alert Banner */}
           <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 sm:p-5 flex items-start gap-3 text-amber-950">
@@ -428,7 +566,6 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
                 </p>
               </div>
 
-              {/* Helpful Tips */}
               <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-4 text-right max-w-md mx-auto text-xs text-amber-900 space-y-1.5">
                 <span className="font-black block text-amber-950">نصائح للحصول على قراءة دقيقة 100%:</span>
                 <p>💡 اضبط إضاءة ساطعة ومباشرة على الروشتة وتجنب الظلال.</p>
@@ -471,7 +608,6 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
                       key={med.id || index}
                       className="bg-white rounded-2xl border border-slate-200/90 p-5 shadow-xs space-y-3.5 hover:border-indigo-300 transition-colors"
                     >
-                      {/* Medicine Title & Badges */}
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <div className="flex items-center gap-2">
@@ -511,7 +647,6 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
                         </div>
                       </div>
 
-                      {/* Plain Arabic Dosage Instruction Box */}
                       <div className="p-4 bg-emerald-50/70 rounded-xl border border-emerald-200 text-emerald-950">
                         <div className="flex items-center gap-1.5 font-black text-xs sm:text-sm text-emerald-900 mb-1">
                           <Clock className="w-4 h-4 text-emerald-700 shrink-0" />
@@ -527,7 +662,6 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
                         )}
                       </div>
 
-                      {/* Purpose & Important Warning */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                         {purposeText && (
                           <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
@@ -546,7 +680,6 @@ export const PrescriptionReader: React.FC<Props> = ({ onSaveResult, initialResul
                         )}
                       </div>
 
-                      {/* Known Equivalents / Alternatives */}
                       {med.alternatives && med.alternatives.length > 0 && (
                         <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-2 text-xs">
                           <span className="text-slate-500 font-bold">بدائل تجارية مطابقة للمادة الفعالة:</span>
