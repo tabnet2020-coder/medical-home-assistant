@@ -379,7 +379,7 @@ export const MedicineDetailPage: React.FC<MedicineDetailPageProps> = ({
               <span>البدائل التجارية المتطابقة بالصور (Commercial Alternatives)</span>
             </h3>
             <p className="text-xs text-slate-300 mt-1">
-              أدوية بديلة مكافئة حيوياً بنسبة 100% تحتوي على نفس المادة الفعالة ({activeIngredient?.nameAr}) وتؤدي نفس الوظيفة تماماً.
+              أدوية تشترك في نفس المادة الفعالة ({activeIngredient?.nameAr})؛ يُنصح بمراجعة الصيدلي للتأكد من تطابق التركيز والشكل الصيدلاني قبل الاستبدال.
             </p>
           </div>
           <span className="px-3.5 py-1.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
@@ -405,7 +405,7 @@ export const MedicineDetailPage: React.FC<MedicineDetailPageProps> = ({
                     <div>
                       <div className="flex items-center justify-between mb-1">
                         <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          بديل متطابق 100%
+                          نفس المادة الفعالة
                         </span>
                         <span className="text-[11px] font-mono text-slate-400 font-bold">
                           {alt.strength}

@@ -22,25 +22,33 @@ interface Props {
   onRefreshPublicStats?: () => void;
 }
 
-const VALID_ADMIN_CODES = ['tabony2026', '2026'];
+function sanitizeCsvCell(value: unknown): string {
+  const str = String(value ?? '');
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
 
 export const VisitorAnalyticsModal: React.FC<Props> = ({
   isOpen,
   onClose,
 }) => {
   const [adminCode, setAdminCode] = useState('');
+  const [activeAdminCode, setActiveAdminCode] = useState<string | null>(null);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [stats, setStats] = useState<VisitorStatsSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
 
-  const fetchStats = async () => {
+  const fetchPublicStats = async () => {
     setIsLoading(true);
     try {
       const res = await fetch('/api/visitor-stats');
       if (res.ok) {
         const data: VisitorStatsSummary = await res.json();
-        setStats(data);
+        setStats(prev => ({
+          ...data,
+          recentVisitors: prev?.recentVisitors
+        }));
       }
     } catch (e) {
       console.warn('Error fetching visitor stats:', e);
@@ -49,29 +57,69 @@ export const VisitorAnalyticsModal: React.FC<Props> = ({
     }
   };
 
+  const fetchAdminLogs = async (codeToVerify: string) => {
+    setIsLoading(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/admin/visitor-logs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminCode: codeToVerify }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        setIsAuthenticated(false);
+        setActiveAdminCode(null);
+        setError(data.error || 'تعذر التحقق من رمز المرور.');
+        return;
+      }
+
+      setIsAuthenticated(true);
+      setActiveAdminCode(codeToVerify);
+      setStats(data as VisitorStatsSummary);
+    } catch (e) {
+      console.warn('Error authenticating admin logs:', e);
+      setError('تعذر الاتصال بالخادم للتحقق من الصلاحية. يرجى المحاولة لاحقاً.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (isOpen) {
-      fetchStats();
+      fetchPublicStats();
+    } else {
+      // Clear sensitive admin session state when modal closes
+      setAdminCode('');
+      setActiveAdminCode(null);
+      setIsAuthenticated(false);
+      setError(null);
     }
   }, [isOpen]);
 
   if (!isOpen) return null;
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-    if (VALID_ADMIN_CODES.includes(adminCode.trim())) {
-      setIsAuthenticated(true);
-      fetchStats();
+    const trimmed = adminCode.trim();
+    if (!trimmed) return;
+    await fetchAdminLogs(trimmed);
+  };
+
+  const handleRefresh = () => {
+    if (isAuthenticated && activeAdminCode) {
+      fetchAdminLogs(activeAdminCode);
     } else {
-      setError('رمز المرور غير صحيح. هذه البوابة مخصصة لمدير النظام فقط.');
+      fetchPublicStats();
     }
   };
 
   const handleExportCSV = () => {
     if (!stats?.recentVisitors || stats.recentVisitors.length === 0) return;
 
-    const headers = ['التاريخ والوقت', 'النشاط / العملية', 'التفاصيل', 'الجهاز', 'المتصفح', 'الدولة', 'عنوان IP'];
+    const headers = ['التاريخ والوقت', 'النشاط / العملية', 'التفاصيل', 'الجهاز', 'المتصفح', 'الدولة', 'عنوان IP (مقنّع)'];
     const rows = stats.recentVisitors.map(v => [
       new Date(v.timestamp).toLocaleString('ar-LY'),
       v.action,
@@ -85,7 +133,7 @@ export const VisitorAnalyticsModal: React.FC<Props> = ({
     const csvContent =
       '\uFEFF' +
       [headers, ...rows]
-        .map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+        .map(row => row.map(cell => sanitizeCsvCell(cell)).join(','))
         .join('\n');
 
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -154,7 +202,7 @@ export const VisitorAnalyticsModal: React.FC<Props> = ({
               <div className="p-4 rounded-2xl bg-teal-50/70 border border-teal-200 text-center">
                 <span className="text-xs font-bold text-teal-800 flex items-center justify-center gap-1">
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
-                  متواجدون الآن
+                  نشطون (آخر 15 د)
                 </span>
                 <p className="text-2xl font-black text-teal-950 mt-1 font-mono">{stats.onlineNow}</p>
               </div>
@@ -189,7 +237,7 @@ export const VisitorAnalyticsModal: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Secure Admin Form - No password shown */}
+          {/* Server-Verified Admin Form */}
           {!isAuthenticated ? (
             <form
               onSubmit={handleLogin}
@@ -199,9 +247,9 @@ export const VisitorAnalyticsModal: React.FC<Props> = ({
                 <Lock className="w-5 h-5" />
               </div>
               <div>
-                <h4 className="text-sm font-black text-slate-900">سجل الزوار التفصيلي (خاص بمدير النظام)</h4>
+                <h4 className="text-sm font-black text-slate-900">سجل الزوار التفصيلي (محمي من الخادم)</h4>
                 <p className="text-xs text-slate-500 mt-1">
-                  أدخل رمز المرور السري لعرض تفاصيل الزوار وعناوين IP وتصدير السجل إلى Excel.
+                  أدخل رمز مرور المدير المعتمد على الخادم لعرض سجل النشاط التفصيلي وتصديره إلى Excel.
                 </p>
               </div>
 
@@ -217,15 +265,16 @@ export const VisitorAnalyticsModal: React.FC<Props> = ({
                   type="password"
                   value={adminCode}
                   onChange={e => setAdminCode(e.target.value)}
-                  placeholder="أدخل رمز المرور..."
+                  placeholder="أدخل رمز مرور المدير..."
+                  autoComplete="off"
                   className="flex-1 px-3.5 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-600 text-center font-mono"
                 />
                 <button
                   type="submit"
-                  disabled={!adminCode.trim()}
+                  disabled={!adminCode.trim() || isLoading}
                   className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
                 >
-                  دخول
+                  {isLoading ? 'جارٍ التحقق...' : 'دخول'}
                 </button>
               </div>
             </form>
@@ -240,7 +289,7 @@ export const VisitorAnalyticsModal: React.FC<Props> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={fetchStats}
+                    onClick={handleRefresh}
                     className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />

@@ -5,8 +5,11 @@ services:
     plan: free
     buildCommand: npm install --legacy-peer-deps --include=dev && npm run build
     startCommand: npm start
+    healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
       - key: GEMINI_API_KEY
+        sync: false
+      - key: ADMIN_ACCESS_CODE
         sync: false
