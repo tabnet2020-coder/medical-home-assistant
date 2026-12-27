@@ -15,9 +15,11 @@ import {
   ZapOff,
   Aperture,
   Search,
-  ScanLine
+  ScanLine,
+  ArrowRight
 } from 'lucide-react';
-import { ImageEnhancementOptions } from '../types';
+import { ImageEnhancementOptions, Medicine } from '../types';
+import { MedicinePackagingVisual } from './MedicinePackagingVisual';
 
 export interface SampleItem {
   id: string;
@@ -25,6 +27,7 @@ export interface SampleItem {
   subtitle: string;
   previewUrl: string;
   barcode?: string;
+  medicine?: Medicine;
 }
 
 interface Props {
@@ -36,11 +39,8 @@ interface Props {
   isAnalyzing: boolean;
 }
 
-// Helper: compress image file/dataURL smartly based on scan mode for faster upload & higher OCR clarity
-export const compressImageFile = (
-  file: File | string,
-  mode: 'medicine' | 'lab' | 'prescription' = 'lab'
-): Promise<string> => {
+// Helper: compress image file/dataURL to max 1280px maintaining aspect ratio at 0.80 JPEG quality
+export const compressImageFile = (file: File | string): Promise<string> => {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -60,10 +60,7 @@ export const compressImageFile = (
         return;
       }
 
-      // Lighter & faster for medicine boxes, sharper for lab tables & handwritten prescriptions
-      const MAX_DIMENSION = mode === 'medicine' ? 1024 : 1360;
-      const QUALITY = mode === 'medicine' ? 0.78 : 0.82;
-
+      const MAX_DIMENSION = 1280;
       let targetWidth = origWidth;
       let targetHeight = origHeight;
 
@@ -80,7 +77,7 @@ export const compressImageFile = (
       const canvas = document.createElement('canvas');
       canvas.width = targetWidth;
       canvas.height = targetHeight;
-      const ctx = canvas.getContext('2d', { alpha: false });
+      const ctx = canvas.getContext('2d');
       if (!ctx) {
         if (typeof file === 'string') resolve(file);
         else {
@@ -91,10 +88,8 @@ export const compressImageFile = (
         return;
       }
 
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-      const compressedDataUrl = canvas.toDataURL('image/jpeg', QUALITY);
+      const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.80);
       resolve(compressedDataUrl);
     };
 
@@ -140,7 +135,22 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
 
   // Barcode search state
   const [barcodeInput, setBarcodeInput] = useState('');
-  const [sampleOffset, setSampleOffset] = useState(() => Math.floor(Math.random() * 10));
+  const [failedSampleImages, setFailedSampleImages] = useState<Record<string, boolean>>({});
+  const [sampleOffset, setSampleOffset] = useState<number>(() => {
+    const total = samples?.length || 1;
+    try {
+      const storageKey = `mha_sample_launch_offset_${mode}`;
+      const prevRaw = localStorage.getItem(storageKey);
+      const nextOffset =
+        prevRaw !== null
+          ? (parseInt(prevRaw, 10) + 3) % total
+          : Math.floor(Math.random() * total);
+      localStorage.setItem(storageKey, String(nextOffset));
+      return Number.isNaN(nextOffset) ? 0 : nextOffset;
+    } catch {
+      return Math.floor(Math.random() * total);
+    }
+  });
 
   // Enhancement filters
   const [enhancements, setEnhancements] = useState<ImageEnhancementOptions>({
@@ -164,25 +174,13 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
   const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
-  // Stop camera cleanly if component unmounts
-  useEffect(() => {
-    return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach(track => track.stop());
-        streamRef.current = null;
-      }
-    };
-  }, []);
-
-  // Apply filters and auto-resize via Canvas only when user actually changes filters
+  // Apply filters and auto-resize via Canvas
   const applyImageFilters = (imageElement: HTMLImageElement) => {
     const canvas = canvasRef.current || document.createElement('canvas');
     const origWidth = imageElement.naturalWidth || imageElement.width || 1280;
     const origHeight = imageElement.naturalHeight || imageElement.height || 720;
 
-    const MAX_DIMENSION = mode === 'medicine' ? 1024 : 1360;
-    const QUALITY = mode === 'medicine' ? 0.78 : 0.82;
-
+    const MAX_DIMENSION = 1280;
     let targetWidth = origWidth;
     let targetHeight = origHeight;
 
@@ -198,46 +196,28 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
 
     canvas.width = targetWidth;
     canvas.height = targetHeight;
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
     ctx.filter = `contrast(${enhancements.contrast}%) brightness(${enhancements.brightness}%) ${
       enhancements.grayscale ? 'grayscale(100%)' : ''
     }`;
 
     ctx.drawImage(imageElement, 0, 0, targetWidth, targetHeight);
 
-    const enhancedDataUrl = canvas.toDataURL('image/jpeg', QUALITY);
+    const enhancedDataUrl = canvas.toDataURL('image/jpeg', 0.80);
     setEnhancedImageSrc(enhancedDataUrl);
   };
 
   useEffect(() => {
     if (!rawImageSrc) return;
-
-    // Skip redundant canvas re-encoding when filters are untouched
-    const isDefaultFilter =
-      enhancements.contrast === 100 &&
-      enhancements.brightness === 100 &&
-      !enhancements.grayscale;
-
-    if (isDefaultFilter) {
-      setEnhancedImageSrc(rawImageSrc);
-      return;
-    }
-
-    const timer = setTimeout(() => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        applyImageFilters(img);
-      };
-      img.src = rawImageSrc;
-    }, 140);
-
-    return () => clearTimeout(timer);
-  }, [rawImageSrc, enhancements, mode]);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      applyImageFilters(img);
+    };
+    img.src = rawImageSrc;
+  }, [rawImageSrc, enhancements]);
 
   // Camera handlers
   const startCamera = async () => {
@@ -261,7 +241,7 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
 
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
-        const capabilities = videoTrack.getCapabilities ? (videoTrack.getCapabilities() as any) : null;
+        const capabilities = (videoTrack.getCapabilities ? (videoTrack.getCapabilities() as any) : null);
         setHasTorch(Boolean(capabilities && capabilities.torch));
       }
 
@@ -312,7 +292,7 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
     const canvas = canvasRef.current || document.createElement('canvas');
     canvas.width = video.videoWidth || 1280;
     canvas.height = video.videoHeight || 720;
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -320,7 +300,7 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
     stopCamera();
     setActiveSource('upload');
     try {
-      const compressed = await compressImageFile(rawDataUrl, mode);
+      const compressed = await compressImageFile(rawDataUrl);
       setRawImageSrc(compressed);
     } catch {
       setRawImageSrc(rawDataUrl);
@@ -331,7 +311,7 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const compressed = await compressImageFile(file, mode);
+      const compressed = await compressImageFile(file);
       setRawImageSrc(compressed);
     } catch (err) {
       console.error('Failed to compress image file:', err);
@@ -349,7 +329,7 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
     try {
-      const compressed = await compressImageFile(file, mode);
+      const compressed = await compressImageFile(file);
       setRawImageSrc(compressed);
     } catch (err) {
       console.error('Failed to compress dropped file:', err);
@@ -359,15 +339,6 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
       };
       reader.readAsDataURL(file);
     }
-  };
-
-  const applySmartEnhance = () => {
-    setEnhancements({
-      contrast: mode === 'medicine' ? 115 : 132,
-      brightness: 106,
-      grayscale: mode === 'prescription',
-      sharpen: true
-    });
   };
 
   const resetAutoEnhance = () => {
@@ -402,7 +373,8 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
 
   const handleCycleSamples = () => {
     if (!samples || samples.length === 0) return;
-    setSampleOffset(prev => (prev + 1) % samples.length);
+    const step = samples.length > 3 ? 3 : 1;
+    setSampleOffset(prev => (prev + step) % samples.length);
   };
 
   return (
@@ -507,8 +479,8 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
             </button>
 
             <button
-              onClick={applySmartEnhance}
-              title="تحسين تلقائي للتباين لتوضيح الأرقام وخط الطبيب"
+              onClick={resetAutoEnhance}
+              title="تحسين تلقائي للتباين لمنع قراءة 7 كـ 1"
               className="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1 transition-all cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
@@ -712,14 +684,34 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
                       }}
                       className="group relative border border-slate-200 hover:border-emerald-500 rounded-xl overflow-hidden bg-slate-50/50 hover:bg-emerald-50/20 p-3.5 transition-all cursor-pointer flex flex-col justify-between"
                     >
-                      <div className="aspect-4/3 rounded-lg overflow-hidden bg-slate-200 mb-3 relative">
-                        <img
-                          src={sample.previewUrl}
-                          alt={sample.name}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        />
-                        <div className="absolute inset-0 bg-slate-950/20 group-hover:bg-slate-950/0 transition-colors" />
-                        <span className="absolute bottom-2 right-2 px-2 py-0.5 bg-slate-900/80 text-white text-[10px] rounded-md font-medium backdrop-blur-xs">
+                      <div className="aspect-4/3 rounded-lg overflow-hidden bg-slate-100 mb-3 relative">
+                        {sample.medicine ? (
+                          <MedicinePackagingVisual
+                            medicine={sample.medicine}
+                            size="sm"
+                            className="w-full h-full !h-full !rounded-lg !border-0 !shadow-none group-hover:scale-[1.02] transition-transform duration-300"
+                          />
+                        ) : sample.previewUrl && !failedSampleImages[sample.id] ? (
+                          <>
+                            <img
+                              src={sample.previewUrl}
+                              alt={sample.name}
+                              onError={() =>
+                                setFailedSampleImages(prev => ({ ...prev, [sample.id]: true }))
+                              }
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                            />
+                            <div className="absolute inset-0 bg-slate-950/20 group-hover:bg-slate-950/0 transition-colors" />
+                          </>
+                        ) : (
+                          <div className="w-full h-full bg-gradient-to-br from-emerald-50 via-teal-50 to-sky-100 flex flex-col items-center justify-center p-3 text-center">
+                            <Sparkles className="w-7 h-7 text-emerald-600 mb-1.5" />
+                            <span className="text-[11px] font-bold text-slate-700 line-clamp-2">
+                              {sample.name}
+                            </span>
+                          </div>
+                        )}
+                        <span className="absolute bottom-2 right-2 px-2 py-0.5 bg-slate-900/80 text-white text-[10px] rounded-md font-medium backdrop-blur-xs pointer-events-none">
                           جاهز للفحص
                         </span>
                       </div>
@@ -769,8 +761,6 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
                     <div className="text-center bg-slate-900/60 text-white text-[11px] py-1 px-3 rounded-full mx-auto backdrop-blur-xs">
                       {mode === 'medicine'
                         ? 'ضع اسم الدواء والمادة الفعالة داخل الإطار'
-                        : mode === 'prescription'
-                        ? 'ضع الروشتة كاملة داخل الإطار بإضاءة واضحة'
                         : 'ضع جدول نتائج التحاليل داخل الإطار بوضوح'}
                     </div>
                     <div className="flex justify-between">
@@ -843,7 +833,7 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
               <Upload className="w-8 h-8" />
             </div>
             <h3 className="text-base font-bold text-slate-800 mt-4">
-              اسحب وأفلت صورة {mode === 'medicine' ? 'علبة الدواء' : mode === 'prescription' ? 'الروشتة الطبية' : 'ورقة التحليل'} هنا
+              اسحب وأفلت صورة {mode === 'medicine' ? 'علبة الدواء' : 'ورقة التحليل'} هنا
             </h3>
             <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
               أو اضغط لاختيار صورة من هاتفك أو جهازك بصيغ (JPG, PNG, WEBP). احرص على إضاءة جيدة لضمان دقة القراءة.
@@ -856,25 +846,17 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
           <div className="space-y-4">
             {showEnhancerTools && (
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 text-xs space-y-3.5 animate-in fade-in duration-200">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center justify-between">
                   <span className="font-bold text-slate-800 flex items-center gap-1.5">
                     <Sliders className="w-4 h-4 text-emerald-600" />
                     أدوات ضبط وضوح المستند (لمنع قراءة 7 كـ 1):
                   </span>
-                  <div className="flex items-center gap-3">
-                    <button
-                      onClick={applySmartEnhance}
-                      className="text-emerald-700 hover:underline font-bold cursor-pointer"
-                    >
-                      تطبيق الإعداد المثالي المقترح
-                    </button>
-                    <button
-                      onClick={resetAutoEnhance}
-                      className="text-slate-500 hover:text-slate-800 hover:underline font-medium cursor-pointer"
-                    >
-                      استعادة الأصل
-                    </button>
-                  </div>
+                  <button
+                    onClick={resetAutoEnhance}
+                    className="text-emerald-700 hover:underline font-bold cursor-pointer"
+                  >
+                    تطبيق الإعداد المثالي المقترح
+                  </button>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-1">
@@ -956,7 +938,6 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
                   onClick={() => {
                     setRawImageSrc(null);
                     setEnhancedImageSrc(null);
-                    resetAutoEnhance();
                   }}
                   className="p-1.5 rounded-lg bg-slate-900/80 text-slate-200 hover:text-white hover:bg-slate-900 backdrop-blur-xs cursor-pointer"
                   title="تغيير الصورة"
@@ -976,7 +957,6 @@ export const ImageCaptureAndEnhancer: React.FC<Props> = ({
                   onClick={() => {
                     setRawImageSrc(null);
                     setEnhancedImageSrc(null);
-                    resetAutoEnhance();
                   }}
                   className="px-4 py-2.5 text-xs font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer"
                 >

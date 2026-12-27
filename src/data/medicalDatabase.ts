@@ -1103,68 +1103,25 @@ export const labReferencesList: LabReference[] = [
   }
 ];
 
-export const sampleMedicineDemos = [
-  {
-    id: 'sample_panadol',
-    name: 'علبة بانادول إكسترا (Panadol Extra)',
-    subtitle: '500 مجم باراسيتامول + 65 مجم كافيين',
-    category: 'مسكن آلام وخافض حرارة',
-    previewUrl: 'https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?w=600&auto=format&fit=crop&q=80',
+export const sampleMedicineDemos = medicinesList.map((med) => {
+  const ingredient = activeIngredientsList.find((ing) => ing.id === med.activeIngredientId);
+  return {
+    id: `sample_${med.id}`,
+    name: `${med.tradeNameAr} (${med.tradeNameEn})`,
+    subtitle: `${med.strength} • ${ingredient ? ingredient.nameAr : med.dosageForm}`,
+    category: ingredient ? ingredient.drugClass : med.dosageForm,
+    previewUrl: '',
+    medicine: med,
     mockData: {
-      tradeName: 'Panadol Extra',
-      activeIngredient: 'Paracetamol',
-      strength: '500mg Paracetamol + 65mg Caffeine',
-      manufacturer: 'GlaxoSmithKline (GSK)',
+      tradeName: med.tradeNameEn || med.tradeNameAr,
+      activeIngredient: ingredient ? ingredient.nameEn : med.activeIngredientId,
+      strength: med.strength,
+      manufacturer: med.manufacturer,
       confidence: 96,
       clarity: 'high'
     }
-  },
-  {
-    id: 'sample_augmentin',
-    name: 'علبة أوجمنتين 1 جم (Augmentin 1g)',
-    subtitle: 'أموكسيسيلين + كلافولانيك (مضاد حيوي)',
-    category: 'مضاد حيوي واسع المجال',
-    previewUrl: 'https://images.unsplash.com/photo-1471864190281-a93a3070b6de?w=600&auto=format&fit=crop&q=80',
-    mockData: {
-      tradeName: 'Augmentin 1g',
-      activeIngredient: 'Amoxicillin + Clavulanic Acid',
-      strength: '1000mg',
-      manufacturer: 'GSK',
-      confidence: 94,
-      clarity: 'high'
-    }
-  },
-  {
-    id: 'sample_brufen',
-    name: 'علبة بروفين 400 (Brufen 400mg)',
-    subtitle: 'إيبوبروفين - مسكن ومضاد التهاب',
-    category: 'مسكن ومضاد للالتهاب',
-    previewUrl: 'https://images.unsplash.com/photo-1587854692152-cbe660dbde88?w=600&auto=format&fit=crop&q=80',
-    mockData: {
-      tradeName: 'Brufen 400mg',
-      activeIngredient: 'Ibuprofen',
-      strength: '400mg',
-      manufacturer: 'Abbott',
-      confidence: 92,
-      clarity: 'high'
-    }
-  },
-  {
-    id: 'sample_nosifol',
-    name: 'أكياس نوسيفول (NosiFol - Sakura Italia)',
-    subtitle: 'إينوزيتول + فوليك أسيد + زنك + فيتامينات B',
-    category: 'مكمل علاجي لدعم الخصوبة وتكيس المبايض',
-    previewUrl: 'https://images.unsplash.com/photo-1550572017-edd951aa8f72?w=600&auto=format&fit=crop&q=80',
-    mockData: {
-      tradeName: 'NosiFol',
-      activeIngredient: 'Inositol + Folic Acid + Zinc + Betaine + Vitamin B6 + Vitamin B12',
-      strength: '30 Sachets of 5.5g',
-      manufacturer: 'Sakura Italia',
-      confidence: 97,
-      clarity: 'high'
-    }
-  }
-];
+  };
+});
 
 export const sampleLabDemos = [
   {
